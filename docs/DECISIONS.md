@@ -45,3 +45,17 @@ Append-only log. Format: number, date, decision, why.
 19. **Command line runs `$SHELL -i -c` for zsh/bash** so aliases and functions from .zshrc/.bashrc work.
     Costs ~90 ms of rc startup per command (measured), unnoticeable next to running a command. A persistent
     mc-style subshell would avoid that but is much more machinery; revisit only if startup gets slow.
+
+## M3 (2026-12-02)
+20. **Own SFTP v3 client over `ssh -s host sftp`** instead of a crate. libssh2/russh don't read
+    ~/.ssh/config (aliases, ProxyJump, IdentityFile); `openssh-sftp-client` does, but it is tokio-async
+    and we're sync threads. SFTP v3 is small and frozen; the client is a few hundred lines with tests
+    against the real sftp-server binary.
+21. **ControlMaster per host, one sftp session per user (UI, each job).** Auth happens once; sessions are
+    cheap; a big transfer never blocks browsing.
+22. **Auth prompts on the real terminal.** Try BatchMode first, fall back to a suspended-TUI interactive ssh.
+    We never handle passwords ourselves and never touch known_hosts.
+23. **Pipelined transfers** (64 × 32 KiB in flight). Without it, SFTP is latency-bound.
+24. **Generic copy engine over a `Vfs` enum** (Local | Sftp session). Keeps decision 10 (enums, no trait
+    objects); one engine for every direction instead of per-direction code paths.
+25. **Remote listing is async; local stays sync.** Local is fast and sync avoids flicker; the network isn't.
