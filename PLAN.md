@@ -25,11 +25,12 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 
 ## Keys (beyond mc defaults)
 - Sort (Total Commander style, repeat = reverse): Ctrl-F3 name, Ctrl-F4 ext,
-  Ctrl-F5 mtime, Ctrl-F6 size. Sort popup on F9 (Esc 9) for terminals that eat Ctrl-F*.
+  Ctrl-F5 mtime, Ctrl-F6 size. Sort order also in the F9 menu (Left/Right) for terminals that eat Ctrl-F*.
 - Quick search: Ctrl-S / Alt-S (mc). Alt-P/Alt-N = command history (mc), Alt-A = put path.
 - Pack selection/current dir: Alt-F5 (Total Commander) → dialog with target name; format from extension
   (.zip, .tar.gz, .tar.xz, .tar.zst). Default target: other panel.
 - Enter on archive = browse inside. F5 out of it = extract.
+- F9 pull-down menu (mc layout); Left/Right → SFTP link… picks a host from ~/.ssh/config.
 - Ctrl-Q quick view (replaces the other panel). Alt-J jobs list (Del cancels). Alt-K key bar.
 - SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.
 

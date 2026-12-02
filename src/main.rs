@@ -1,5 +1,6 @@
 mod archive;
 mod jobs;
+mod menu;
 mod ops;
 mod panel;
 mod preview;
@@ -27,7 +28,7 @@ use std::{env, fs};
 
 const HELP: &str = "\
 F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
-F7 mkdir     F8 delete   F9 sort     F10 quit    Esc+digit = F-key
+F7 mkdir     F8 delete   F9 menu     F10 quit    Esc+digit = F-key
 Tab other panel   Enter open/run   Ctrl-PgUp parent dir
 Ins / Ctrl-T select   + select glob   - unselect glob   * invert
 Ctrl-S / Alt-S quick search (again = next)
@@ -46,6 +47,7 @@ pub enum Act {
     Mkdir,
     Tag(bool),
     Pack(PathBuf, Vec<PathBuf>), // base dir, sources
+    Connect,
     Then(Box<dyn FnOnce(&mut App)>),
 }
 
@@ -56,6 +58,8 @@ pub enum Mode {
     Message(String),
     Sort { sel: usize },
     Jobs { sel: usize },
+    Menu { top: usize, sel: usize },
+    Hosts { sel: usize, hosts: Vec<String> }, // index 0 = "Other…"
 }
 
 /// Result of a background (remote) listing: panel, generation, location, entries, cursor target.
@@ -345,13 +349,13 @@ impl App {
             Mode::Normal => self.key_normal(k, term),
             Mode::Message(_) => {}
             Mode::Confirm { msg, act } => match k.code {
-                KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.exec(act, String::new()),
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.exec(act, String::new(), term),
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
                 _ => self.mode = Mode::Confirm { msg, act },
             },
             Mode::Input { title, mut text, act } => {
                 match k.code {
-                    KeyCode::Enter => return self.exec(act, text),
+                    KeyCode::Enter => return self.exec(act, text, term),
                     KeyCode::Esc => return,
                     KeyCode::Backspace => drop(text.pop()),
                     KeyCode::Char('u') if ctrl => text.clear(),
@@ -375,6 +379,45 @@ impl App {
                 if !self.jobs.list.is_empty() {
                     self.mode = Mode::Jobs { sel: sel.min(self.jobs.list.len() - 1) };
                 }
+            }
+            Mode::Menu { mut top, mut sel } => {
+                let n = menu::items(top).len();
+                match k.code {
+                    KeyCode::Left => (top, sel) = ((top + menu::TITLES.len() - 1) % menu::TITLES.len(), 0),
+                    KeyCode::Right | KeyCode::Tab => (top, sel) = ((top + 1) % menu::TITLES.len(), 0),
+                    KeyCode::Up => sel = (sel + n - 1) % n,
+                    KeyCode::Down => sel = (sel + 1) % n,
+                    KeyCode::Enter => return self.run_menu(top, sel, term),
+                    KeyCode::Esc | KeyCode::F(9) | KeyCode::F(10) => return,
+                    _ => {}
+                }
+                self.mode = Mode::Menu { top, sel };
+            }
+            Mode::Hosts { mut sel, hosts } => {
+                let n = hosts.len();
+                match k.code {
+                    KeyCode::Up => sel = (sel + n - 1) % n,
+                    KeyCode::Down => sel = (sel + 1) % n,
+                    KeyCode::PageUp | KeyCode::Home => sel = 0,
+                    KeyCode::PageDown | KeyCode::End => sel = n - 1,
+                    KeyCode::Esc => return,
+                    KeyCode::Enter if sel == 0 => {
+                        return self.mode = Mode::Input {
+                            title: " SFTP link: host, host:path or sftp://user@host:port/path ".into(),
+                            text: String::new(),
+                            act: Act::Connect,
+                        };
+                    }
+                    KeyCode::Enter => return self.connect(term, hosts[sel].clone(), None, String::new()),
+                    // type a letter to jump to the next host starting with it
+                    KeyCode::Char(c) => {
+                        if let Some(i) = (1..n).map(|i| (sel + i) % n).find(|&i| i > 0 && hosts[i].to_lowercase().starts_with(c.to_ascii_lowercase())) {
+                            sel = i;
+                        }
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::Hosts { sel, hosts };
             }
             Mode::Sort { mut sel } => {
                 let pick = match k.code {
@@ -600,10 +643,7 @@ impl App {
                 let on = if self.panel().loc.is_remote() { format!(" on {}", self.panel().loc.title()) } else { String::new() };
                 self.mode = Mode::Confirm { msg: format!("Delete {what}{on}?"), act: Act::Delete(targets) }
             }
-            9 => {
-                let cur = self.panel().sort;
-                self.mode = Mode::Sort { sel: ui::SORTS.iter().position(|(k, _)| *k == cur).unwrap_or(0) };
-            }
+            9 => self.mode = Mode::Menu { top: if self.active == 0 { 0 } else { 4 }, sel: 0 },
             10 => {
                 let msg = match self.jobs.list.len() {
                     0 => "Quit xc?".into(),
@@ -621,7 +661,7 @@ impl App {
         }
     }
 
-    fn exec(&mut self, act: Act, text: String) {
+    fn exec(&mut self, act: Act, text: String, term: &mut DefaultTerminal) {
         match act {
             Act::Copy(srcs) | Act::Move(srcs) if text.trim().is_empty() => drop(srcs),
             Act::Copy(srcs) => self.transfer(&srcs, &text, false),
@@ -665,6 +705,38 @@ impl App {
                 }
             }
             Act::Tag(on) => self.panel().tag_glob(text.trim(), on),
+            Act::Connect if text.trim().is_empty() => {}
+            Act::Connect => {
+                let t = text.trim();
+                // a bare host name means its home dir
+                let (dest, port, path) = sftp::parse_remote(t).unwrap_or_else(|| (t.to_string(), None, String::new()));
+                self.connect(term, dest, port, path);
+            }
+        }
+    }
+
+    fn run_menu(&mut self, top: usize, sel: usize, term: &mut DefaultTerminal) {
+        match top {
+            0 => self.active = 0,
+            4 => self.active = 1,
+            _ => {}
+        }
+        match menu::items(top)[sel].cmd {
+            menu::Cmd::Key(code, mods) => self.key_normal(KeyEvent::new(code, mods), term),
+            menu::Cmd::Sort => {
+                let cur = self.panel().sort;
+                self.mode = Mode::Sort { sel: ui::SORTS.iter().position(|(k, _)| *k == cur).unwrap_or(0) };
+            }
+            menu::Cmd::Sftp => {
+                let mut hosts = vec!["Other host…".to_string()];
+                hosts.extend(menu::ssh_hosts());
+                self.mode = Mode::Hosts { sel: 0, hosts };
+            }
+            menu::Cmd::Select(on) => {
+                let title = if on { " Select " } else { " Unselect " };
+                self.mode = Mode::Input { title: title.into(), text: "*".into(), act: Act::Tag(on) };
+            }
+            menu::Cmd::Invert => self.panel().invert_tags(),
         }
     }
 

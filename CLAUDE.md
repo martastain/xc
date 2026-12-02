@@ -24,6 +24,7 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 - `src/archive.rs` — archive detect/index/list/extract/pack (untrusted input!).
 - `src/preview.rs` — quick view; async `bat` highlighting + ANSI parser, hex dump.
 - `src/sftp.rs` — own SFTP v3 client over `ssh -s`, ControlMaster per host, `parse_remote`.
+- `src/menu.rs` — F9 menu definitions, ~/.ssh/config host list.
 - `src/vfs.rs` — `Endpoint` (Local | Sftp host) and `Vfs` (Local | Sftp session) for the copy engine.
 - Tests: the ssh test in ops.rs runs only if `ssh -o BatchMode=yes localhost` works.
 

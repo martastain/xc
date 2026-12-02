@@ -59,3 +59,9 @@ Append-only log. Format: number, date, decision, why.
 24. **Generic copy engine over a `Vfs` enum** (Local | Sftp session). Keeps decision 10 (enums, no trait
     objects); one engine for every direction instead of per-direction code paths.
 25. **Remote listing is async; local stays sync.** Local is fast and sync avoids flicker; the network isn't.
+
+## Post-M3 feedback (2026-12-02)
+26. **F9 = mc-style pull-down menu** (Left / File / Command / Options / Right); the user reaches for F9
+    out of mc habit, e.g. to open an SFTP link. Sort order moved into the Left/Right menus (Ctrl-F3..F6
+    stay). "SFTP link…" lists concrete `Host` names from ~/.ssh/config plus "Other host…" for typing
+    an address. Menu items that equal a key are dispatched as that key, so there is one code path per action.

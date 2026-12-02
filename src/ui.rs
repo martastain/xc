@@ -54,7 +54,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 
     // key bar
-    let labels = ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "Sort", "Quit"];
+    let labels = ["Help", "Menu", "View", "Edit", "Copy", "RenMov", "Mkdir", "Delete", "PullDn", "Quit"];
     let w = keys.width / 10;
     for (i, lab) in labels.iter().enumerate() {
         let n = format!("{}", i + 1);
@@ -197,6 +197,26 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
 fn draw_dialog(f: &mut Frame, app: &App) {
     let (title, body, color): (&str, Vec<Line>, Color) = match &app.mode {
         Mode::Normal => return,
+        Mode::Menu { top, sel } => return draw_menu(f, *top, *sel),
+        Mode::Hosts { sel, hosts } => {
+            // scroll the list so the selection stays visible
+            let h = (f.area().height as usize).saturating_sub(10).max(3);
+            let off = sel.saturating_sub(h - 1);
+            let mut v: Vec<Line> = hosts
+                .iter()
+                .enumerate()
+                .skip(off)
+                .take(h)
+                .map(|(i, name)| {
+                    let st = if i == *sel { Style::new().bg(SURFACE1) } else { Style::new() };
+                    let st = if i == 0 { st.fg(OVERLAY) } else { st };
+                    Line::styled(format!(" {name}"), st)
+                })
+                .collect();
+            v.push(Line::default());
+            v.push(hint("Enter connect · type a letter to jump · Esc cancel"));
+            (" SFTP link (~/.ssh/config) ", v, LAVENDER)
+        }
         Mode::Input { title, text, .. } => (
             title,
             vec![Line::styled(format!("{text}▏"), Style::new().fg(TEXT).bg(SURFACE0)), Line::default(), hint("Enter ok · Esc cancel")],
@@ -246,6 +266,45 @@ fn draw_dialog(f: &mut Frame, app: &App) {
         .title(Span::styled(title.to_string(), Style::new().fg(color).add_modifier(Modifier::BOLD)))
         .style(Style::new().bg(MANTLE).fg(TEXT));
     f.render_widget(Paragraph::new(body).block(block).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_menu(f: &mut Frame, top: usize, sel: usize) {
+    use crate::menu::{items, TITLES};
+    let bar = Rect { height: 1, ..f.area() };
+    f.render_widget(Clear, bar);
+    let mut spans = vec![Span::styled("  ", Style::new().bg(SURFACE0))];
+    let mut x = 2u16;
+    let mut drop_x = 2u16;
+    for (i, t) in TITLES.iter().enumerate() {
+        if i == top {
+            drop_x = x;
+        }
+        let st = if i == top { Style::new().fg(CRUST).bg(LAVENDER) } else { Style::new().fg(TEXT).bg(SURFACE0) };
+        spans.push(Span::styled(format!(" {t} "), st));
+        spans.push(Span::styled("   ", Style::new().bg(SURFACE0)));
+        x += t.len() as u16 + 5;
+    }
+    f.render_widget(Line::from(spans).style(Style::new().bg(SURFACE0)), bar);
+
+    let list = items(top);
+    let w = list.iter().map(|it| it.label.chars().count() + it.key.len() + 4).max().unwrap_or(10) as u16 + 2;
+    let area = Rect { x: drop_x.min(f.area().width.saturating_sub(w)), y: 1, width: w.min(f.area().width), height: (list.len() as u16 + 2).min(f.area().height - 1) };
+    f.render_widget(Clear, area);
+    let inner_w = w.saturating_sub(2) as usize;
+    let lines: Vec<Line> = list
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let pad = inner_w.saturating_sub(it.label.chars().count() + it.key.len() + 2);
+            let bg = if i == sel { SURFACE1 } else { MANTLE };
+            Line::from(vec![
+                Span::styled(format!(" {}{}", it.label, " ".repeat(pad)), Style::new().fg(TEXT).bg(bg)),
+                Span::styled(format!("{} ", it.key), Style::new().fg(OVERLAY).bg(bg)),
+            ])
+        })
+        .collect();
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(LAVENDER)).style(Style::new().bg(MANTLE));
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn hint(s: &str) -> Line<'static> {
