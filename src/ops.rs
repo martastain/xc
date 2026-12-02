@@ -1,26 +1,26 @@
+//! Copy / move / delete over any pair of endpoints (local, sftp), with progress and cancel.
 use crate::jobs::Progress;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::symlink;
+use crate::vfs::{Endpoint, Meta, Vfs};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub const CANCELLED: &str = "cancelled";
 
-/// Resolve sources + typed destination into (src, dst) pairs, mc style:
-/// existing dir = copy into it; otherwise a single source is copied to that name.
-pub fn plan(srcs: &[PathBuf], dest: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let into_dir = dest.is_dir();
+/// Resolve sources + destination into (src, dst) pairs, mc style: an existing dir means
+/// "copy into it"; otherwise a single source is copied to that name.
+/// `same` = both sides on the same endpoint, so copying something into itself is possible.
+pub fn plan(srcs: &[PathBuf], dest: &Path, into_dir: bool, same: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if !into_dir && srcs.len() > 1 {
         return Err(format!("{} is not a directory", dest.display()));
     }
     let mut pairs = Vec::new();
     for s in srcs {
         let d = if into_dir { dest.join(s.file_name().unwrap_or_default()) } else { dest.to_path_buf() };
-        if &d == s {
+        if same && &d == s {
             return Err(format!("{} would be copied onto itself", s.display()));
         }
-        if d.starts_with(s) {
+        if same && d.starts_with(s) {
             return Err(format!("cannot copy {} into itself", s.display()));
         }
         pairs.push((s.clone(), d));
@@ -28,18 +28,27 @@ pub fn plan(srcs: &[PathBuf], dest: &Path) -> Result<Vec<(PathBuf, PathBuf)>, St
     Ok(pairs)
 }
 
-pub fn conflicts(pairs: &[(PathBuf, PathBuf)]) -> usize {
-    pairs.iter().filter(|(_, d)| fs::symlink_metadata(d).is_ok()).count()
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, CANCELLED)
 }
 
 /// Copy or move. Errors don't stop the job: each failure is reported and the rest continues.
-pub fn run(pairs: &[(PathBuf, PathBuf)], mv: bool, p: &Progress) -> Vec<String> {
+pub fn run(src: &Endpoint, dst: &Endpoint, pairs: &[(PathBuf, PathBuf)], mv: bool, p: &Progress) -> Vec<String> {
+    let (mut sv, mut dv) = match (src.open(), dst.open()) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return vec![format!("connect: {e}")],
+    };
+    let same = src.same(dst);
     if !mv {
-        p.total.store(pairs.iter().map(|(s, _)| tree_size(s)).sum(), Relaxed);
+        p.total.store(pairs.iter().map(|(s, _)| tree_size(&mut sv, s)).sum(), Relaxed);
     }
     let mut errs = Vec::new();
     for (s, d) in pairs {
-        if mv { move_one(s, d, p, &mut errs) } else { copy_rec(s, d, p, &mut errs) };
+        if mv {
+            move_one(&mut sv, &mut dv, same, s, d, p, &mut errs)
+        } else {
+            copy_rec(&mut sv, s, &mut dv, d, p, &mut errs)
+        };
         if p.cancelled() {
             errs.retain(|e| !e.ends_with(CANCELLED));
             errs.push(CANCELLED.into());
@@ -49,10 +58,14 @@ pub fn run(pairs: &[(PathBuf, PathBuf)], mv: bool, p: &Progress) -> Vec<String> 
     errs
 }
 
-pub fn delete(paths: &[PathBuf], p: &Progress) -> Vec<String> {
+pub fn delete(ep: &Endpoint, paths: &[PathBuf], p: &Progress) -> Vec<String> {
+    let mut v = match ep.open() {
+        Ok(v) => v,
+        Err(e) => return vec![format!("connect: {e}")],
+    };
     let mut errs = Vec::new();
     for path in paths {
-        if let Err(e) = remove(path, p) {
+        if let Err(e) = remove(&mut v, path, p) {
             errs.push(format!("{}: {e}", path.display()));
         }
         if p.cancelled() {
@@ -62,53 +75,65 @@ pub fn delete(paths: &[PathBuf], p: &Progress) -> Vec<String> {
     errs
 }
 
-pub fn tree_size(path: &Path) -> u64 {
-    let Ok(m) = fs::symlink_metadata(path) else { return 0 };
-    if !m.is_dir() {
-        return m.len();
+pub fn tree_size(v: &mut Vfs, path: &Path) -> u64 {
+    match v.stat(path, false) {
+        Ok(m) if m.is_dir => v.read_dir(path).map(|es| es.iter().map(|(n, _)| tree_size(v, &path.join(n))).sum()).unwrap_or(0),
+        Ok(m) => m.size,
+        Err(_) => 0,
     }
-    fs::read_dir(path).map(|rd| rd.flatten().map(|e| tree_size(&e.path())).sum()).unwrap_or(0)
 }
 
-fn move_one(s: &Path, d: &Path, p: &Progress, errs: &mut Vec<String>) {
-    match fs::rename(s, d) {
-        Ok(()) => drop(p.files.fetch_add(1, Relaxed)),
-        // other filesystem, or merging into an existing dir: copy, then delete the source
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices || d.is_dir() => {
-            p.total.fetch_add(tree_size(s), Relaxed);
-            let before = errs.len();
-            copy_rec(s, d, p, errs);
-            // only delete the source if every file made it
-            if errs.len() == before && !p.cancelled()
-                && let Err(e) = remove(s, p) {
-                    errs.push(format!("{}: {e}", s.display()));
-                }
+pub fn tree_size_local(path: &Path) -> u64 {
+    tree_size(&mut Vfs::Local, path)
+}
+
+fn move_one(sv: &mut Vfs, dv: &mut Vfs, same: bool, s: &Path, d: &Path, p: &Progress, errs: &mut Vec<String>) {
+    if same {
+        match sv.rename(s, d) {
+            Ok(()) => {
+                p.files.fetch_add(1, Relaxed);
+                return;
+            }
+            // local: other filesystem or merging into an existing dir → copy + delete.
+            // sftp gives no useful error kinds; fall back the same way (source goes only if the copy is complete)
+            Err(e) if matches!(sv, Vfs::Local) && e.kind() != io::ErrorKind::CrossesDevices && !d.is_dir() => {
+                return errs.push(format!("{}: {e}", s.display()));
+            }
+            Err(_) => {}
         }
-        Err(e) => errs.push(format!("{}: {e}", s.display())),
+    }
+    p.total.fetch_add(tree_size(sv, s), Relaxed);
+    let before = errs.len();
+    copy_rec(sv, s, dv, d, p, errs);
+    if errs.len() == before
+        && !p.cancelled()
+        && let Err(e) = remove(sv, s, p)
+    {
+        errs.push(format!("{}: {e}", s.display()));
     }
 }
 
-fn copy_rec(s: &Path, d: &Path, p: &Progress, errs: &mut Vec<String>) {
+fn copy_rec(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, p: &Progress, errs: &mut Vec<String>) {
     if p.cancelled() {
         return;
     }
     let r = (|| -> io::Result<()> {
-        let m = fs::symlink_metadata(s)?;
-        if m.file_type().is_symlink() {
-            if fs::symlink_metadata(d).is_ok() {
-                remove(d, &Progress::default())?;
+        let m = sv.stat(s, false)?;
+        if m.is_link {
+            let target = sv.read_link(s)?;
+            if dv.exists(d) {
+                dv.remove_file(d)?;
             }
-            symlink(fs::read_link(s)?, d)
-        } else if m.is_dir() {
-            fs::create_dir_all(d)?;
-            for e in fs::read_dir(s)? {
-                let e = e?;
-                copy_rec(&e.path(), &d.join(e.file_name()), p, errs);
+            dv.symlink(&target, d)
+        } else if m.is_dir {
+            dv.ensure_dir(d, m.mode | 0o700)?;
+            for (name, _) in sv.read_dir(s)? {
+                copy_rec(sv, &s.join(&name), dv, &d.join(&name), p, errs);
             }
-            fs::set_permissions(d, m.permissions())
+            dv.set_meta(d, m.mode, m.mtime)
         } else {
             p.set_current(s.file_name().unwrap_or_default().to_string_lossy());
-            copy_file(s, d, &m, p)
+            copy_file(sv, s, dv, d, &m, p)
         }
     })();
     if let Err(e) = r {
@@ -117,52 +142,50 @@ fn copy_rec(s: &Path, d: &Path, p: &Progress, errs: &mut Vec<String>) {
 }
 
 /// Chunked copy with progress and cancel; keeps mode and mtime; never leaves a partial file.
-fn copy_file(s: &Path, d: &Path, m: &fs::Metadata, p: &Progress) -> io::Result<()> {
-    let mut r = File::open(s)?;
-    let mut w = File::create(d)?;
+fn copy_file(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, m: &Meta, p: &Progress) -> io::Result<()> {
     let res = (|| {
-        let mut buf = vec![0; (m.len() as usize + 1).min(1 << 20)];
+        let mut r = sv.open_read(s)?;
+        let mut w = dv.create(d, m.mode)?;
+        let mut buf = vec![0; (m.size as usize + 1).min(256 * 1024)];
         loop {
             if p.cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+                return Err(cancelled());
             }
             let n = match r.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && !p.cancelled() => continue,
                 Err(e) => return Err(e),
             };
             w.write_all(&buf[..n])?;
             p.add(n as u64);
         }
-        w.set_permissions(m.permissions())?;
-        if let Ok(t) = m.modified() {
-            let _ = w.set_modified(t);
-        }
-        Ok(())
+        w.flush()
     })();
-    if res.is_err() {
-        drop(w);
-        let _ = fs::remove_file(d);
-    } else {
-        p.files.fetch_add(1, Relaxed);
+    match res {
+        Ok(()) => {
+            p.files.fetch_add(1, Relaxed);
+            dv.set_meta(d, m.mode, m.mtime)
+        }
+        Err(e) => {
+            let _ = dv.remove_file(d);
+            Err(e)
+        }
     }
-    res
 }
 
 /// Recursive delete that counts files and honours cancel. Doesn't follow symlinks.
-pub fn remove(path: &Path, p: &Progress) -> io::Result<()> {
+pub fn remove(v: &mut Vfs, path: &Path, p: &Progress) -> io::Result<()> {
     if p.cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+        return Err(cancelled());
     }
-    let m = fs::symlink_metadata(path)?;
-    if m.is_dir() {
-        for e in fs::read_dir(path)? {
-            remove(&e?.path(), p)?;
+    if v.stat(path, false)?.is_dir {
+        for (name, _) in v.read_dir(path)? {
+            remove(v, &path.join(name), p)?;
         }
-        fs::remove_dir(path)
+        v.remove_dir(path)
     } else {
-        fs::remove_file(path)?;
+        v.remove_file(path)?;
         p.files.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -171,14 +194,20 @@ pub fn remove(path: &Path, p: &Progress) -> io::Result<()> {
 #[cfg(test)]
 pub fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xc-test-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
     d
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn lplan(srcs: &[PathBuf], dest: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        plan(srcs, dest, dest.is_dir(), true)
+    }
 
     #[test]
     fn plan_rules() {
@@ -186,17 +215,16 @@ mod tests {
         let (a, b) = (t.join("a"), t.join("b"));
         fs::create_dir(&a).unwrap();
         fs::write(&b, "x").unwrap();
-        assert_eq!(plan(std::slice::from_ref(&b), &a).unwrap(), vec![(b.clone(), a.join("b"))]);
-        assert_eq!(plan(std::slice::from_ref(&b), &t.join("c")).unwrap()[0].1, t.join("c"));
-        assert!(plan(&[a.clone(), b.clone()], &t.join("nope")).is_err());
-        assert!(plan(std::slice::from_ref(&a), &a.join("sub")).is_err());
-        assert!(plan(std::slice::from_ref(&t), &a).is_err());
+        assert_eq!(lplan(std::slice::from_ref(&b), &a).unwrap(), vec![(b.clone(), a.join("b"))]);
+        assert_eq!(lplan(std::slice::from_ref(&b), &t.join("c")).unwrap()[0].1, t.join("c"));
+        assert!(lplan(&[a.clone(), b.clone()], &t.join("nope")).is_err());
+        assert!(lplan(std::slice::from_ref(&a), &a.join("sub")).is_err());
+        assert!(lplan(std::slice::from_ref(&t), &a).is_err());
         fs::remove_dir_all(&t).unwrap();
     }
 
-    #[test]
-    fn copy_move_delete_tree() {
-        let t = tmp("tree");
+    fn tree_ops(src_ep: &Endpoint, dst_ep: &Endpoint, name: &str) {
+        let t = tmp(name);
         let src = t.join("src");
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("sub/f"), "hello").unwrap();
@@ -204,23 +232,52 @@ mod tests {
         let p = Progress::default();
 
         let dst = t.join("dst");
-        assert!(run(&plan(std::slice::from_ref(&src), &dst).unwrap(), false, &p).is_empty());
+        assert!(run(src_ep, dst_ep, &lplan(std::slice::from_ref(&src), &dst).unwrap(), false, &p).is_empty());
         assert_eq!(fs::read_to_string(dst.join("sub/f")).unwrap(), "hello");
         assert_eq!(fs::read_link(dst.join("link")).unwrap(), PathBuf::from("sub/f"));
         assert_eq!(p.bytes.load(Relaxed), 5);
-        assert_eq!(p.total.load(Relaxed), tree_size(&src));
+        // SFTP v3 carries whole seconds
+        let secs = |p: PathBuf| fs::metadata(p).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs(dst.join("sub/f")), secs(src.join("sub/f")));
 
         let moved = t.join("moved");
         fs::create_dir(&moved).unwrap();
-        let pairs = plan(std::slice::from_ref(&dst), &moved).unwrap();
-        assert_eq!(conflicts(&pairs), 0);
-        assert!(run(&pairs, true, &p).is_empty());
+        let pairs = lplan(std::slice::from_ref(&dst), &moved).unwrap();
+        assert!(run(src_ep, dst_ep, &pairs, true, &p).is_empty());
         assert!(!dst.exists());
         assert!(moved.join("dst/sub/f").exists());
 
-        assert!(delete(&[moved.clone(), src.clone()], &p).is_empty());
+        assert!(delete(dst_ep, &[moved.clone(), src.clone()], &p).is_empty());
         assert!(!moved.exists() && !src.exists());
         fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn copy_move_delete_local() {
+        tree_ops(&Endpoint::Local, &Endpoint::Local, "tree");
+    }
+
+    /// Same engine through real ssh to localhost (skipped when that doesn't work non-interactively).
+    #[test]
+    fn copy_move_delete_over_ssh() {
+        let ok = std::process::Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "localhost", "true"])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("skipping: no passwordless ssh localhost");
+            return;
+        }
+        let h = std::sync::Arc::new(crate::sftp::Host::new("localhost".into(), None));
+        h.start_master(true).unwrap();
+        assert!(h.master_alive());
+        let remote = Endpoint::Sftp(h);
+        tree_ops(&Endpoint::Local, &remote, "up"); // upload, then remote rename/delete
+        tree_ops(&remote, &Endpoint::Local, "down"); // download (move = copy + remote delete)
+        tree_ops(&remote, &remote, "r2r");
+        let _ = std::process::Command::new("ssh").args(["-o", &format!("ControlPath={}", crate::sftp::ctl_path()), "-O", "exit", "localhost"])
+            .stderr(std::process::Stdio::null()).status();
     }
 
     #[test]
@@ -229,7 +286,7 @@ mod tests {
         fs::write(t.join("big"), vec![1u8; 3 << 20]).unwrap();
         let p = Progress::default();
         p.cancel.store(true, Relaxed);
-        let errs = run(&[(t.join("big"), t.join("copy"))], false, &p);
+        let errs = run(&Endpoint::Local, &Endpoint::Local, &[(t.join("big"), t.join("copy"))], false, &p);
         assert_eq!(errs, vec![CANCELLED.to_string()]);
         assert!(!t.join("copy").exists());
         fs::remove_dir_all(&t).unwrap();

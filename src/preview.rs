@@ -47,6 +47,7 @@ fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
                 out.push(dim("inside an archive: F3 to view, F5 to extract"));
             }
         }
+        Loc::Sftp(..) => out.push(dim(if e.is_dir { "remote directory: Enter to open" } else { "remote file: F3 to view, F4 to edit" })),
         Loc::Local(dir) => {
             let path = if e.is_up() { dir.parent().unwrap_or(&dir).to_path_buf() } else { dir.join(&e.os) };
             if e.is_dir {

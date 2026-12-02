@@ -3,15 +3,20 @@ mod jobs;
 mod ops;
 mod panel;
 mod preview;
+mod sftp;
 mod shell;
 mod ui;
+mod vfs;
 
 use notify::{EventKind, RecursiveMode, Watcher};
 use archive::Index;
 use jobs::Jobs;
 use panel::{Loc, Panel, SortKey};
 use ratatui::text::Line;
+use sftp::Host;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use vfs::Endpoint;
 use std::sync::Arc;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
@@ -31,7 +36,8 @@ Ctrl-O shell (panel follows its cwd)   Ctrl-R reload   Ctrl-U swap panels
 Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
-Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse";
+Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
+cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)";
 
 pub enum Act {
     Copy(Vec<PathBuf>),
@@ -52,6 +58,9 @@ pub enum Mode {
     Jobs { sel: usize },
 }
 
+/// Result of a background (remote) listing: panel, generation, location, entries, cursor target.
+type Load = (usize, u64, Loc, std::io::Result<Vec<panel::Entry>>, Option<OsString>);
+
 pub struct App {
     pub panels: [Panel; 2],
     pub active: usize,
@@ -69,6 +78,9 @@ pub struct App {
     ix_rx: mpsc::Receiver<(PathBuf, std::io::Result<Index>)>,
     pub bat_tx: mpsc::Sender<(String, usize, Vec<Line<'static>>)>,
     bat_rx: mpsc::Receiver<(String, usize, Vec<Line<'static>>)>,
+    hosts: HashMap<String, Arc<Host>>,
+    load_tx: mpsc::Sender<Load>,
+    load_rx: mpsc::Receiver<Load>,
     notices: Vec<String>,
     history: Vec<String>,
     hist: usize,
@@ -80,6 +92,7 @@ fn main() -> std::io::Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| "/".into());
     let (ix_tx, ix_rx) = mpsc::channel();
     let (bat_tx, bat_rx) = mpsc::channel();
+    let (load_tx, load_rx) = mpsc::channel();
     let mut app = App {
         panels: [Panel::new(cwd.clone()), Panel::new(cwd)],
         active: 0,
@@ -97,6 +110,9 @@ fn main() -> std::io::Result<()> {
         ix_rx,
         bat_tx,
         bat_rx,
+        hosts: HashMap::new(),
+        load_tx,
+        load_rx,
         notices: Vec::new(),
         history: Vec::new(),
         hist: 0,
@@ -109,7 +125,7 @@ fn main() -> std::io::Result<()> {
 
     let mut term = ratatui::init();
     while !app.quit {
-        let want: Vec<PathBuf> = app.panels.iter().map(|p| p.loc.shell_dir()).collect();
+        let want: Vec<PathBuf> = app.panels.iter().filter_map(|p| p.loc.watch_dir()).collect();
         if want != watched {
             if let Some(w) = watcher.as_mut() {
                 for d in &watched {
@@ -144,7 +160,90 @@ impl App {
     }
 
     fn reload_all(&mut self) {
-        self.panels.iter_mut().for_each(Panel::reload);
+        for i in 0..2 {
+            let p = &mut self.panels[i];
+            if p.loc.is_remote() {
+                let (loc, keep) = (p.loc.clone(), p.current().map(|e| e.os.clone()));
+                self.go(i, loc, keep);
+            } else {
+                p.reload();
+            }
+        }
+    }
+
+    /// Navigate panel `i`. Local/archive listings are read now; remote ones on a thread
+    /// (the panel shows "loading…" and keeps its old listing until the result arrives).
+    fn go(&mut self, i: usize, loc: Loc, select: Option<OsString>) {
+        if !loc.is_remote() {
+            match self.panels[i].cd(loc) {
+                Err(e) => self.mode = Mode::Message(format!("cd: {e}")),
+                Ok(()) => {
+                    if let Some(n) = select {
+                        self.panels[i].select(&n);
+                    }
+                }
+            }
+            return;
+        }
+        let p = &mut self.panels[i];
+        p.generation += 1;
+        p.loading = true;
+        let (generation, hidden, tx) = (p.generation, p.show_hidden, self.load_tx.clone());
+        std::thread::spawn(move || {
+            let r = panel::list(&loc, hidden);
+            let _ = tx.send((i, generation, loc, r, select));
+        });
+    }
+
+    fn go_active(&mut self, target: Option<(Loc, Option<OsString>)>) {
+        if let Some((loc, sel)) = target {
+            self.go(self.active, loc, sel);
+        }
+    }
+
+    /// Connect (once per host) and open `path` ("" = remote home) in the active panel.
+    /// Auth prompts, if any, happen on the real terminal.
+    fn connect(&mut self, term: &mut DefaultTerminal, dest: String, port: Option<u16>, path: String) {
+        let key = match port {
+            Some(p) => format!("{dest}:{p}"),
+            None => dest.clone(),
+        };
+        let h = self.hosts.entry(key).or_insert_with(|| Arc::new(Host::new(dest, port))).clone();
+        if !h.master_alive() && h.start_master(true).is_err() {
+            let label = h.label();
+            let r = shell::suspend(term, || {
+                println!("xc: connecting to {label}…");
+                h.start_master(false)
+            });
+            if let Err(e) = r {
+                return self.mode = Mode::Message(format!("ssh {}: {e}", h.label()));
+            }
+        }
+        let path = if path.is_empty() { ".".to_string() } else { path };
+        match h.with_ui(|s| s.realpath(Path::new(&path))) {
+            Ok(real) => self.go(self.active, Loc::Sftp(h, real), None),
+            Err(e) => self.mode = Mode::Message(format!("{}:{path}: {e}", h.label())),
+        }
+    }
+
+    /// Typed target → (endpoint, path). `host:path` must be a host we're connected to;
+    /// relative paths are relative to the active panel (local or remote); absolute plain paths are local.
+    fn resolve_dest(&self, text: &str) -> Result<(Endpoint, PathBuf), String> {
+        let t = text.trim();
+        if let Some((dest, port, path)) = sftp::parse_remote(t)
+            && !Path::new(t).exists()
+        {
+            let key = match port {
+                Some(p) => format!("{dest}:{p}"),
+                None => dest,
+            };
+            let h = self.hosts.get(&key).ok_or_else(|| format!("not connected to {key} (open it with cd {key}: first)"))?;
+            return Ok((Endpoint::Sftp(h.clone()), normalize(&PathBuf::from(path))));
+        }
+        match &self.panels[self.active].loc {
+            Loc::Sftp(h, dir) if !t.starts_with('/') && !t.starts_with('~') => Ok((Endpoint::Sftp(h.clone()), normalize(&dir.join(t)))),
+            _ => Ok((Endpoint::Local, self.resolve(t))),
+        }
     }
 
     /// Collect finished jobs and archive indexes; surface errors once no dialog is open.
@@ -179,6 +278,28 @@ impl App {
                 Err(_) => {}
             }
         }
+        while let Ok((i, generation, loc, r, select)) = self.load_rx.try_recv() {
+            let p = &mut self.panels[i];
+            if p.generation != generation {
+                continue; // superseded by a later navigation
+            }
+            p.loading = false;
+            match r {
+                Ok(entries) if p.loc == loc => {
+                    p.reload_with(entries);
+                    if let Some(n) = select {
+                        p.select(&n);
+                    }
+                }
+                Ok(entries) => {
+                    p.set_listing(loc, entries);
+                    if let Some(n) = select {
+                        p.select(&n);
+                    }
+                }
+                Err(e) => self.notices.push(format!("{}: {e}", loc.title())),
+            }
+        }
         // bat finished: swap highlighted lines in if the quick view still shows that file
         while let Ok((key, skip, lines)) = self.bat_rx.try_recv() {
             if let Some((_, l)) = self.preview.as_mut().filter(|(k, _)| *k == key) {
@@ -209,7 +330,7 @@ impl App {
 
     fn open_archive(&mut self, path: PathBuf) {
         match self.index(&path) {
-            Some(ix) => self.cd_result(|p| p.cd(Loc::Archive(ix, PathBuf::new()))),
+            Some(ix) => self.go(self.active, Loc::Archive(ix, PathBuf::new()), None),
             None => self.pending_enter = Some((self.active, path)),
         }
     }
@@ -333,7 +454,10 @@ impl App {
             KeyCode::Tab => self.active ^= 1,
             KeyCode::Up => self.panel().move_by(-1),
             KeyCode::Down => self.panel().move_by(1),
-            KeyCode::PageUp if ctrl => self.cd_result(|p| p.go_parent()),
+            KeyCode::PageUp if ctrl => {
+                let t = self.panel().parent_target();
+                self.go_active(t);
+            }
             KeyCode::PageUp => self.panel().move_by(1 - h),
             KeyCode::PageDown => self.panel().move_by(h - 1),
             KeyCode::Home => self.panel().cursor = 0,
@@ -364,11 +488,17 @@ impl App {
             KeyCode::Char('r') if ctrl => self.reload_all(),
             KeyCode::Char('u') if ctrl => self.panels.swap(0, 1),
             KeyCode::Char('o') if ctrl => {
-                let dir = self.panel().loc.shell_dir();
-                if let Some(d) = shell::suspend(term, || shell::subshell(&dir))
-                    && d != dir {
-                        self.cd_result(|p| p.cd(Loc::Local(d)));
+                if let Loc::Sftp(h, dir) = self.panel().loc.clone() {
+                    let mut c = h.remote_cmd(&dir, None);
+                    shell::suspend(term, || drop(c.status()));
+                } else {
+                    let dir = self.panel().loc.shell_dir();
+                    if let Some(d) = shell::suspend(term, || shell::subshell(&dir))
+                        && d != dir
+                    {
+                        self.go(self.active, Loc::Local(d), None);
                     }
+                }
                 self.reload_all();
             }
             KeyCode::Char('w') if ctrl => {
@@ -390,7 +520,7 @@ impl App {
             }
             KeyCode::Char(c @ ('a' | 'A')) if alt => {
                 let i = if c == 'A' || k.modifiers.contains(KeyModifiers::SHIFT) { self.active ^ 1 } else { self.active };
-                let s = format!("{} ", quote(&self.panels[i].loc.shell_dir().display().to_string()));
+                let s = format!("{} ", quote(&self.panels[i].loc.address()));
                 self.insert(&s);
             }
             KeyCode::Char('p') if alt && self.hist > 0 => {
@@ -416,7 +546,7 @@ impl App {
     }
 
     fn fkey(&mut self, n: u8, term: &mut DefaultTerminal) {
-        let other = self.panels[self.active ^ 1].loc.shell_dir().display().to_string();
+        let other = self.panels[self.active ^ 1].loc.address();
         let other_arc = self.panels[self.active ^ 1].loc.is_archive();
         let in_arc = self.panel().loc.is_archive();
         let targets = self.panel().targets();
@@ -433,6 +563,12 @@ impl App {
                 let (file, dir) = (p.loc.child(&e.os), p.loc.shell_dir());
                 match &p.loc {
                     Loc::Local(_) => shell::suspend(term, || shell::open_with(var, fb, &file, &dir)),
+                    Loc::Sftp(h, _) => {
+                        let h = h.clone();
+                        if let Err(e) = remote_open(term, &h, &file, var, fb, n == 4) {
+                            self.mode = Mode::Message(format!("{}: {e}", file.display()));
+                        }
+                    }
                     Loc::Archive(..) if n == 4 => return self.read_only(),
                     Loc::Archive(ix, _) => {
                         // shortcut: extracts synchronously (blocks on huge tar.gz); fine for viewing
@@ -458,7 +594,10 @@ impl App {
                 self.mode = Mode::Input { title: format!(" {verb} {what} to: "), text: other, act };
             }
             7 => self.mode = Mode::Input { title: " Make directory ".into(), text: String::new(), act: Act::Mkdir },
-            8 if !targets.is_empty() => self.mode = Mode::Confirm { msg: format!("Delete {what}?"), act: Act::Delete(targets) },
+            8 if !targets.is_empty() => {
+                let on = if self.panel().loc.is_remote() { format!(" on {}", self.panel().loc.title()) } else { String::new() };
+                self.mode = Mode::Confirm { msg: format!("Delete {what}{on}?"), act: Act::Delete(targets) }
+            }
             9 => {
                 let cur = self.panel().sort;
                 self.mode = Mode::Sort { sel: ui::SORTS.iter().position(|(k, _)| *k == cur).unwrap_or(0) };
@@ -487,9 +626,10 @@ impl App {
             Act::Move(srcs) => self.transfer(&srcs, &text, true),
             Act::Then(f) => f(self),
             Act::Delete(paths) => {
+                let Some(ep) = self.panel().loc.endpoint() else { return self.read_only() };
                 let title = format!("Delete {}", what(&paths));
                 self.panel().tagged.clear();
-                self.jobs.spawn(title, move |p| ops::delete(&paths, p));
+                self.jobs.spawn(title, move |p| ops::delete(&ep, &paths, p));
             }
             Act::Pack(_, srcs) if text.trim().is_empty() => drop(srcs),
             Act::Pack(base, srcs) => {
@@ -507,13 +647,17 @@ impl App {
             }
             Act::Mkdir if text.trim().is_empty() => {}
             Act::Mkdir => {
-                let d = self.resolve(&text);
-                match fs::create_dir_all(&d) {
+                let (ep, d) = match self.resolve_dest(&text) {
+                    Ok(x) => x,
+                    Err(e) => return self.mode = Mode::Message(e),
+                };
+                match ep.mkdir(&d) {
                     Err(e) => self.mode = Mode::Message(format!("mkdir: {e}")),
                     Ok(()) => {
-                        self.reload_all();
-                        if let Some(n) = d.file_name() {
-                            self.panel().select(&n.to_os_string());
+                        let (loc, name) = (self.panel().loc.clone(), d.file_name().map(|n| n.to_os_string()));
+                        self.go(self.active, loc, name);
+                        if self.panels[self.active ^ 1].loc.is_remote() || !self.panel().loc.is_remote() {
+                            self.panels[self.active ^ 1].reload();
                         }
                     }
                 }
@@ -524,7 +668,9 @@ impl App {
 
     fn start_pack(&mut self) {
         let p = &self.panels[self.active];
-        let Loc::Local(dir) = &p.loc else { return self.read_only() };
+        let Loc::Local(dir) = &p.loc else {
+            return self.mode = Mode::Message("only local files can be packed".into());
+        };
         let mut srcs = p.targets();
         let mut base = dir.clone();
         if srcs.is_empty() {
@@ -537,7 +683,7 @@ impl App {
             _ => dir.file_name().map_or("archive".into(), |n| n.to_string_lossy().into_owned()),
         };
         let other = &self.panels[self.active ^ 1].loc;
-        let to = if other.is_archive() { dir.clone() } else { other.shell_dir() };
+        let to = if let Loc::Local(o) = other { o.clone() } else { dir.clone() };
         self.mode = Mode::Input {
             title: format!(" Pack {} to (.zip .tar.gz .tar.xz .tar.zst …): ", what(&srcs)),
             text: to.join(format!("{name}.tar.gz")).display().to_string(),
@@ -546,22 +692,30 @@ impl App {
     }
 
     fn transfer(&mut self, srcs: &[PathBuf], dest: &str, mv: bool) {
-        let dest = self.resolve(dest);
-        let pairs = match ops::plan(srcs, &dest) {
+        let (dep, dest) = match self.resolve_dest(dest) {
+            Ok(x) => x,
+            Err(e) => return self.mode = Mode::Message(e),
+        };
+        let src = self.panel().loc.clone();
+        if src.is_archive() && !matches!(dep, Endpoint::Local) {
+            return self.mode = Mode::Message("archives extract to local dirs only (for now)".into());
+        }
+        let into_dir = dep.stat(&dest, true).is_ok_and(|m| m.is_dir);
+        let same = src.endpoint().is_some_and(|e| e.same(&dep));
+        let pairs = match ops::plan(srcs, &dest, into_dir, same) {
             Err(e) => return self.mode = Mode::Message(e),
             Ok(p) => p,
         };
-        let n_conflicts = ops::conflicts(&pairs);
+        let n_conflicts = pairs.iter().filter(|(_, d)| dep.stat(d, false).is_ok()).count();
         let title = format!("{} {}", if mv { "Move" } else { "Copy" }, what(srcs));
-        let ix = match &self.panel().loc {
-            Loc::Archive(ix, _) => Some(ix.clone()),
-            Loc::Local(_) => None,
-        };
         let go = move |app: &mut App| {
             app.panels[app.active].tagged.clear();
-            match ix {
-                Some(ix) => app.jobs.spawn(title.replacen("Copy", "Extract", 1), move |p| archive::extract(&ix, &pairs, p)),
-                None => app.jobs.spawn(title, move |p| ops::run(&pairs, mv, p)),
+            match src {
+                Loc::Archive(ix, _) => app.jobs.spawn(title.replacen("Copy", "Extract", 1), move |p| archive::extract(&ix, &pairs, p)),
+                loc => {
+                    let sep = loc.endpoint().expect("not an archive");
+                    app.jobs.spawn(title, move |p| ops::run(&sep, &dep, &pairs, mv, p))
+                }
             }
         };
         match n_conflicts {
@@ -574,12 +728,18 @@ impl App {
     fn open(&mut self, term: &mut DefaultTerminal) {
         let p = &self.panels[self.active];
         match p.current() {
-            Some(e) if e.is_dir => self.cd_result(|p| p.enter()),
+            Some(e) if e.is_dir => {
+                let t = p.enter_target();
+                self.go_active(t);
+            }
+            Some(e) if p.loc.is_remote() && archive::detect(&e.name).is_some() => {
+                self.mode = Mode::Message("remote archive: copy it to a local panel first (F5)".into());
+            }
             Some(e) if !p.loc.is_archive() && archive::detect(&e.name).is_some() => {
                 let path = p.loc.child(&e.os);
                 self.open_archive(path);
             }
-            Some(e) if e.is_exec() && !p.loc.is_archive() => {
+            Some(e) if e.is_exec() && matches!(p.loc, Loc::Local(_)) => {
                 let (cmd, dir) = (format!("./{}", quote(&e.name)), p.loc.shell_dir());
                 shell::suspend(term, || shell::run(&cmd, &dir));
                 self.reload_all();
@@ -598,25 +758,36 @@ impl App {
         let t = cmd.trim();
         if t == "cd" || t.starts_with("cd ") {
             let arg = t[2..].trim().trim_matches(|c| c == '\'' || c == '"');
-            let target = match arg {
-                "" => PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into())),
-                "-" => match self.panel().prev.clone() {
-                    Some(d) => return self.cd_result(|p| p.cd(d)),
+            if let Some((dest, port, path)) = sftp::parse_remote(arg).filter(|_| !Path::new(arg).exists()) {
+                return self.connect(term, dest, port, path);
+            }
+            let target = match (arg, self.panel().loc.clone()) {
+                ("", _) => Loc::Local(PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into()))),
+                ("-", _) => match self.panel().prev.clone() {
+                    Some(d) => d,
                     None => return,
                 },
-                a => self.resolve(a),
+                ("~", Loc::Sftp(h, _)) => match h.with_ui(|s| s.realpath(Path::new("."))) {
+                    Ok(home) => Loc::Sftp(h, home),
+                    Err(e) => return self.mode = Mode::Message(format!("cd: {e}")),
+                },
+                (a, Loc::Sftp(h, dir)) => Loc::Sftp(h, normalize(&dir.join(a))),
+                (a, _) => Loc::Local(self.resolve(a)),
             };
-            return self.cd_result(|p| p.cd(Loc::Local(target)));
+            return self.go(self.active, target, None);
         }
-        let dir = self.panel().loc.shell_dir();
-        shell::suspend(term, || shell::run(&cmd, &dir));
+        if let Loc::Sftp(h, dir) = self.panel().loc.clone() {
+            let c = h.remote_cmd(&dir, Some(&cmd));
+            let label = h.label();
+            shell::suspend(term, || {
+                println!("{label}:{}$ {cmd}", dir.display());
+                shell::run_and_wait(c)
+            });
+        } else {
+            let dir = self.panel().loc.shell_dir();
+            shell::suspend(term, || shell::run(&cmd, &dir));
+        }
         self.reload_all();
-    }
-
-    fn cd_result(&mut self, f: impl FnOnce(&mut Panel) -> std::io::Result<()>) {
-        if let Err(e) = f(self.panel()) {
-            self.mode = Mode::Message(format!("cd: {e}"));
-        }
     }
 
     /// `~` expansion, relative to the active panel, `.`/`..` folded.
@@ -639,6 +810,36 @@ impl App {
         self.cmd_cur = s.len();
         self.cmd = s;
     }
+}
+
+/// F3/F4 on a remote file: download to temp, open locally, upload back if F4 changed it.
+/// shortcut: synchronous transfer on the UI thread; fine for the text files people view/edit.
+fn remote_open(term: &mut DefaultTerminal, h: &Host, file: &Path, var: &str, fb: &str, edit: bool) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let tmp = env::temp_dir().join(format!("xc-remote-{}", std::process::id()));
+    fs::create_dir_all(&tmp)?;
+    let local = tmp.join(file.file_name().unwrap_or_default());
+    let mode = h.with_ui(|s| {
+        let mut data = Vec::new();
+        s.reader(file)?.read_to_end(&mut data)?;
+        fs::write(&local, &data)?;
+        Ok(s.stat(file)?.mode())
+    });
+    let res = mode.and_then(|mode| {
+        let before = fs::metadata(&local)?.modified()?;
+        shell::suspend(term, || shell::open_with(var, fb, &local, &tmp));
+        if edit && fs::metadata(&local)?.modified()? != before {
+            let data = fs::read(&local)?;
+            h.with_ui(|s| {
+                let mut w = s.writer(file, mode)?;
+                w.write_all(&data)?;
+                w.flush()
+            })?;
+        }
+        Ok(())
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    res
 }
 
 fn what(paths: &[PathBuf]) -> String {

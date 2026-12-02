@@ -45,7 +45,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_jobs(f, jobs, app);
 
     // command line
-    let prompt = format!("{}$ ", tilde(&app.panels[active].loc.shell_dir()));
+    let loc = &app.panels[active].loc;
+    let prompt = if loc.is_remote() { format!("{}$ ", loc.title()) } else { format!("{}$ ", tilde(&loc.shell_dir())) };
     let x = cmd.x + (prompt.chars().count() + app.cmd[..app.cmd_cur].chars().count()) as u16;
     f.render_widget(Line::from(vec![Span::styled(prompt, Style::new().fg(GREEN)), Span::styled(&app.cmd, Style::new().fg(TEXT))]), cmd);
     if matches!(app.mode, Mode::Normal) && app.panels[active].search.is_none() {
@@ -169,12 +170,14 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
 
     let line = if pending {
         Line::styled("reading archive…", Style::new().fg(PEACH))
+    } else if p.loading {
+        Line::styled("loading…", Style::new().fg(PEACH))
     } else if let Some(s) = &p.search {
         Line::styled(format!("search: {s}"), Style::new().fg(YELLOW))
     } else if !p.tagged.is_empty() {
         Line::styled(format!("{} selected, {}", p.tagged.len(), human(p.tagged_size())), Style::new().fg(YELLOW))
     } else if let Some(e) = p.current().filter(|e| !e.is_up()) {
-        let link = if e.is_link && !p.loc.is_archive() {
+        let link = if e.is_link && matches!(p.loc, crate::panel::Loc::Local(_)) {
             std::fs::read_link(p.loc.child(&e.os)).map(|t| format!(" -> {}", t.display())).unwrap_or_default()
         } else {
             String::new()

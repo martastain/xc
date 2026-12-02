@@ -1,7 +1,7 @@
 //! Read-only archive browsing (zip, tar.*), extraction and packing.
 //! Archive contents are untrusted input: see `safe()` and `no_symlink_on_way()`.
 use crate::jobs::Progress;
-use crate::ops::{tree_size, CANCELLED};
+use crate::ops::{tree_size_local, CANCELLED};
 use crate::panel::Entry;
 use chrono::{Local, TimeZone};
 use std::collections::BTreeMap;
@@ -399,7 +399,7 @@ pub fn pack(base: &Path, srcs: &[PathBuf], out: &Path, p: &Progress) -> Vec<Stri
     let Some(kind) = detect(&out.to_string_lossy()) else {
         return vec!["unknown archive type: use .zip, .tar, .tar.gz, .tar.xz, .tar.zst or .tar.bz2".into()];
     };
-    p.total.store(srcs.iter().map(|s| tree_size(s)).sum(), Relaxed);
+    p.total.store(srcs.iter().map(|s| tree_size_local(s)).sum(), Relaxed);
     let items = walk(base, srcs);
     let mut errs = Vec::new();
     let res = match kind {
@@ -527,7 +527,7 @@ mod tests {
 
             let dest = t.join("x");
             fs::create_dir(&dest).unwrap();
-            let pairs = crate::ops::plan(&[PathBuf::from("proj/src")], &dest).unwrap();
+            let pairs = crate::ops::plan(&[PathBuf::from("proj/src")], &dest, true, false).unwrap();
             let errs = extract(&ix, &pairs, &Progress::default());
             assert!(errs.is_empty(), "{ext}: {errs:?}");
             assert_eq!(fs::read_to_string(dest.join("src/deep/x.rs")).unwrap(), "fn main() {}", "{ext}");
@@ -537,7 +537,7 @@ mod tests {
             assert!(extract(&ix, &pairs, &Progress::default()).is_empty(), "{ext}");
             assert_eq!(fs::read_to_string(t.join("single")).unwrap(), "read me", "{ext}");
 
-            let pairs = crate::ops::plan(&[PathBuf::from("proj")], &dest).unwrap();
+            let pairs = crate::ops::plan(&[PathBuf::from("proj")], &dest, true, false).unwrap();
             assert!(extract(&ix, &pairs, &Progress::default()).is_empty());
             assert_eq!(fs::read_link(dest.join("proj/link")).unwrap(), PathBuf::from("README"), "{ext}");
             fs::remove_dir_all(&t).unwrap();

@@ -30,7 +30,13 @@ pub fn run(cmd: &str, dir: &Path) {
     if matches!(Path::new(&sh).file_name().and_then(|n| n.to_str()), Some("zsh" | "bash")) {
         c.arg("-i");
     }
-    if let Err(e) = c.arg("-c").arg(cmd).current_dir(dir).status() {
+    c.arg("-c").arg(cmd).current_dir(dir);
+    run_and_wait(c);
+}
+
+/// Run a prepared command on the normal screen, then wait for a key.
+pub fn run_and_wait(mut c: Command) {
+    if let Err(e) = c.status() {
         println!("xc: {e}");
     }
     print!("\n\x1b[2mPress any key to continue...\x1b[0m");

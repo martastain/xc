@@ -4,6 +4,8 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use crate::archive::Index;
+use crate::sftp::Host;
+use crate::vfs::Endpoint;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,6 +42,7 @@ impl Entry {
 pub enum Loc {
     Local(PathBuf),
     Archive(Arc<Index>, PathBuf), // inner path, "" = archive root
+    Sftp(Arc<Host>, PathBuf),     // absolute remote path
 }
 
 impl PartialEq for Loc {
@@ -47,17 +50,55 @@ impl PartialEq for Loc {
         match (self, o) {
             (Loc::Local(a), Loc::Local(b)) => a == b,
             (Loc::Archive(a, x), Loc::Archive(b, y)) => Arc::ptr_eq(a, b) && x == y,
+            (Loc::Sftp(a, x), Loc::Sftp(b, y)) => Arc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
 }
 
 impl Loc {
-    /// Local dir for commands, Ctrl-O and the watcher.
+    /// Local dir for commands, Ctrl-O and relative paths (remote panels: the local home).
     pub fn shell_dir(&self) -> PathBuf {
         match self {
             Loc::Local(p) => p.clone(),
             Loc::Archive(ix, _) => ix.path.parent().unwrap_or(Path::new("/")).to_path_buf(),
+            Loc::Sftp(..) => std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| "/".into()),
+        }
+    }
+    /// Dir to watch for changes; remote panels aren't watched.
+    pub fn watch_dir(&self) -> Option<PathBuf> {
+        (!self.is_remote()).then(|| self.shell_dir())
+    }
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Loc::Sftp(..))
+    }
+    /// Files of this location are reachable through an endpoint (archives aren't: read-only).
+    pub fn endpoint(&self) -> Option<Endpoint> {
+        match self {
+            Loc::Local(_) => Some(Endpoint::Local),
+            Loc::Sftp(h, _) => Some(Endpoint::Sftp(h.clone())),
+            Loc::Archive(..) => None,
+        }
+    }
+    /// Directory path within the endpoint.
+    pub fn path(&self) -> &Path {
+        match self {
+            Loc::Local(p) | Loc::Sftp(_, p) | Loc::Archive(_, p) => p,
+        }
+    }
+    /// What to type to get here (F5/F6 default target): a path, `host:/path` or `sftp://…`.
+    pub fn address(&self) -> String {
+        match self {
+            Loc::Sftp(h, p) if h.port.is_some() => format!("sftp://{}{}", h.label(), p.display()),
+            Loc::Sftp(h, p) => format!("{}:{}", h.dest, p.display()),
+            _ => self.title_raw(),
+        }
+    }
+    fn title_raw(&self) -> String {
+        match self {
+            Loc::Archive(ix, inner) if inner.as_os_str().is_empty() => ix.path.display().to_string(),
+            Loc::Archive(ix, inner) => ix.path.join(inner).display().to_string(),
+            _ => self.path().display().to_string(),
         }
     }
     pub fn title(&self) -> String {
@@ -65,6 +106,7 @@ impl Loc {
             Loc::Local(p) => crate::ui::tilde(p),
             Loc::Archive(ix, inner) if inner.as_os_str().is_empty() => crate::ui::tilde(&ix.path),
             Loc::Archive(ix, inner) => crate::ui::tilde(&ix.path.join(inner)),
+            Loc::Sftp(h, p) => format!("{}:{}", h.label(), p.display()),
         }
     }
     pub fn is_archive(&self) -> bool {
@@ -73,7 +115,7 @@ impl Loc {
     /// Full path of a child: absolute for local, inner path for archives.
     pub fn child(&self, name: &OsString) -> PathBuf {
         match self {
-            Loc::Local(p) => p.join(name),
+            Loc::Local(p) | Loc::Sftp(_, p) => p.join(name),
             Loc::Archive(_, inner) => inner.join(name),
         }
     }
@@ -91,6 +133,8 @@ pub struct Panel {
     pub reverse: bool,
     pub show_hidden: bool,
     pub search: Option<String>,
+    pub generation: u64,      // bumped per async load; only the latest result is applied
+    pub loading: bool,
 }
 
 impl Panel {
@@ -107,6 +151,8 @@ impl Panel {
             reverse: false,
             show_hidden: true,
             search: None,
+            generation: 0,
+            loading: false,
         };
         if p.cd(Loc::Local(dir)).is_err() {
             let _ = p.cd(Loc::Local("/".into()));
@@ -126,6 +172,12 @@ impl Panel {
     /// Change directory; on error the panel stays where it was.
     pub fn cd(&mut self, loc: Loc) -> io::Result<()> {
         let entries = list(&loc, self.show_hidden)?;
+        self.set_listing(loc, entries);
+        Ok(())
+    }
+
+    /// Switch to `loc` with an already-read listing (remote listings arrive from a thread).
+    pub fn set_listing(&mut self, loc: Loc, entries: Vec<Entry>) {
         if self.loc != loc {
             self.prev = Some(std::mem::replace(&mut self.loc, loc));
         }
@@ -135,22 +187,28 @@ impl Panel {
         self.offset = 0;
         self.search = None;
         self.sort_entries();
-        Ok(())
     }
 
-    /// Re-read the current dir, keeping cursor (by name) and tags.
+    /// Re-read the current dir, keeping cursor (by name) and tags. Local/archive only:
+    /// remote panels reload through `App::go`.
     pub fn reload(&mut self) {
-        let keep = self.current().map(|e| e.os.clone());
+        if self.loc.is_remote() {
+            return;
+        }
         match list(&self.loc, self.show_hidden) {
-            Ok(e) => self.entries = e,
+            Ok(e) => self.reload_with(e),
             Err(_) => {
                 // dir (or archive) vanished: climb up until something is readable
                 let mut d = self.loc.shell_dir();
                 while !d.is_dir() && d.pop() {}
                 let _ = self.cd(Loc::Local(d));
-                return;
             }
         }
+    }
+
+    pub fn reload_with(&mut self, entries: Vec<Entry>) {
+        let keep = self.current().map(|e| e.os.clone());
+        self.entries = entries;
         self.sort_entries();
         let names: HashSet<&OsString> = self.entries.iter().map(|e| &e.os).collect();
         self.tagged.retain(|n| names.contains(n));
@@ -204,39 +262,36 @@ impl Panel {
         self.cursor = (self.cursor as isize + d).clamp(0, max) as usize;
     }
 
-    pub fn enter(&mut self) -> io::Result<()> {
-        let Some(e) = self.current() else { return Ok(()) };
+    /// Where Enter on the cursor leads: (location, name to put the cursor on).
+    pub fn enter_target(&self) -> Option<(Loc, Option<OsString>)> {
+        let e = self.current()?;
         if e.is_up() {
-            return self.go_parent();
+            return self.parent_target();
         }
-        if e.is_dir {
-            let child = self.loc.child(&e.os);
-            let loc = match &self.loc {
+        if !e.is_dir {
+            return None;
+        }
+        let child = self.loc.child(&e.os);
+        Some((
+            match &self.loc {
                 Loc::Local(_) => Loc::Local(child),
                 Loc::Archive(ix, _) => Loc::Archive(ix.clone(), child),
-            };
-            return self.cd(loc);
-        }
-        Ok(())
+                Loc::Sftp(h, _) => Loc::Sftp(h.clone(), child),
+            },
+            None,
+        ))
     }
 
-    pub fn go_parent(&mut self) -> io::Result<()> {
+    pub fn parent_target(&self) -> Option<(Loc, Option<OsString>)> {
         let (parent, from) = match &self.loc {
-            Loc::Local(d) => match d.parent() {
-                Some(p) => (Loc::Local(p.to_path_buf()), d.file_name()),
-                None => return Ok(()),
-            },
+            Loc::Local(d) => (Loc::Local(d.parent()?.to_path_buf()), d.file_name()),
+            Loc::Sftp(h, d) => (Loc::Sftp(h.clone(), d.parent()?.to_path_buf()), d.file_name()),
             Loc::Archive(ix, inner) if inner.as_os_str().is_empty() => {
                 (Loc::Local(ix.path.parent().unwrap_or(Path::new("/")).to_path_buf()), ix.path.file_name())
             }
             Loc::Archive(ix, inner) => (Loc::Archive(ix.clone(), inner.parent().unwrap_or(Path::new("")).to_path_buf()), inner.file_name()),
         };
-        let from = from.map(|n| n.to_os_string());
-        self.cd(parent)?;
-        if let Some(n) = from {
-            self.select(&n);
-        }
-        Ok(())
+        Some((parent, from.map(|n| n.to_os_string())))
     }
 
     /// Tagged entries, or the one under the cursor.
@@ -299,9 +354,29 @@ fn up() -> Entry {
     Entry { name: "..".into(), os: "..".into(), is_dir: true, is_link: false, size: 0, mtime: UNIX_EPOCH, mode: 0 }
 }
 
-fn list(loc: &Loc, hidden: bool) -> io::Result<Vec<Entry>> {
+/// Read a location's entries (blocking: call remote ones off the UI thread).
+pub fn list(loc: &Loc, hidden: bool) -> io::Result<Vec<Entry>> {
     let dir = match loc {
         Loc::Local(d) => d,
+        Loc::Sftp(h, dir) => {
+            let items = h.with_ui(|s| {
+                let mut out = Vec::new();
+                for (n, a) in s.read_dir(dir)? {
+                    // symlinks: stat the target to know if it's a dir
+                    let t = if a.is_link() { s.stat(&dir.join(&n)).unwrap_or(a) } else { a };
+                    out.push((n, t, a.is_link()));
+                }
+                Ok(out)
+            })?;
+            let mut v: Vec<Entry> = dir.parent().map(|_| up()).into_iter().collect();
+            for (os, a, is_link) in items {
+                let name = os.to_string_lossy().into_owned();
+                if hidden || !name.starts_with('.') {
+                    v.push(Entry { name, os, is_dir: a.is_dir(), is_link, size: a.size.unwrap_or(0), mtime: a.mtime(), mode: a.perm.unwrap_or(0) });
+                }
+            }
+            return Ok(v);
+        }
         Loc::Archive(ix, inner) => {
             let mut v = vec![up()];
             v.extend(ix.list(inner).into_iter().filter(|e| hidden || !e.name.starts_with('.')));
