@@ -42,3 +42,6 @@ Append-only log. Format: number, date, decision, why.
     plain text shows at once, then bat's ANSI output (parsed by a small SGR parser) replaces it if the
     cursor is still on that file. Backgrounds from bat are ignored to keep the terminal's.
 18. **git repo, branch `main`.** `target/` ignored.
+19. **Command line runs `$SHELL -i -c` for zsh/bash** so aliases and functions from .zshrc/.bashrc work.
+    Costs ~90 ms of rc startup per command (measured), unnoticeable next to running a command. A persistent
+    mc-style subshell would avoid that but is much more machinery; revisit only if startup gets slow.

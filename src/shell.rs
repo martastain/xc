@@ -24,7 +24,13 @@ pub fn suspend<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> T) -> T {
 /// Run a command line through $SHELL in `dir`, then wait for a key like mc does.
 pub fn run(cmd: &str, dir: &Path) {
     println!("{}$ {cmd}", dir.display());
-    if let Err(e) = Command::new(shell()).arg("-c").arg(cmd).current_dir(dir).status() {
+    let sh = shell();
+    let mut c = Command::new(&sh);
+    // interactive, so aliases/functions from .zshrc/.bashrc work (~90 ms startup; fish loads its config anyway)
+    if matches!(Path::new(&sh).file_name().and_then(|n| n.to_str()), Some("zsh" | "bash")) {
+        c.arg("-i");
+    }
+    if let Err(e) = c.arg("-c").arg(cmd).current_dir(dir).status() {
         println!("xc: {e}");
     }
     print!("\n\x1b[2mPress any key to continue...\x1b[0m");
