@@ -658,7 +658,7 @@ impl Host {
             None => format!("cd {q} && exec \"${{SHELL:-/bin/sh}}\" -l"),
         };
         let mut c = self.ssh();
-        c.args(["-t", "-o", "ControlMaster=no", "--"]).arg(&self.dest).arg(run);
+        c.args(["-t", "-q", "-o", "ControlMaster=no", "--"]).arg(&self.dest).arg(run);
         c
     }
 }

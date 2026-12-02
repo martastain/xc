@@ -418,8 +418,10 @@ impl App {
             return self.key_normal(KeyEvent::new(k.code, k.modifiers | KeyModifiers::ALT), term);
         }
         if k.code == KeyCode::Esc {
-            self.esc = Some(Instant::now());
-            self.panel().search = None;
+            // an Esc that cancels quick search is just a cancel, not an Alt prefix
+            if self.panel().search.take().is_none() {
+                self.esc = Some(Instant::now());
+            }
             return;
         }
 

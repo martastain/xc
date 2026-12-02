@@ -108,7 +108,12 @@ fn draw_jobs(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: bool) {
     let border = if active { LAVENDER } else { OVERLAY };
-    let title = clip_left(&p.loc.title(), area.width.saturating_sub(6) as usize);
+    let max = area.width.saturating_sub(6) as usize;
+    // remote: always keep "host:" visible, clip the path
+    let title = match (&p.loc, p.loc.title().split_once(':')) {
+        (crate::panel::Loc::Sftp(..), Some((host, path))) => format!("{host}:{}", clip_left(path, max.saturating_sub(host.len() + 1))),
+        _ => clip_left(&p.loc.title(), max),
+    };
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
