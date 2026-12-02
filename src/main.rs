@@ -67,6 +67,8 @@ pub struct App {
     indexing: HashSet<PathBuf>,
     ix_tx: mpsc::Sender<(PathBuf, std::io::Result<Index>)>,
     ix_rx: mpsc::Receiver<(PathBuf, std::io::Result<Index>)>,
+    pub bat_tx: mpsc::Sender<(String, usize, Vec<Line<'static>>)>,
+    bat_rx: mpsc::Receiver<(String, usize, Vec<Line<'static>>)>,
     notices: Vec<String>,
     history: Vec<String>,
     hist: usize,
@@ -77,6 +79,7 @@ pub struct App {
 fn main() -> std::io::Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| "/".into());
     let (ix_tx, ix_rx) = mpsc::channel();
+    let (bat_tx, bat_rx) = mpsc::channel();
     let mut app = App {
         panels: [Panel::new(cwd.clone()), Panel::new(cwd)],
         active: 0,
@@ -92,6 +95,8 @@ fn main() -> std::io::Result<()> {
         indexing: HashSet::new(),
         ix_tx,
         ix_rx,
+        bat_tx,
+        bat_rx,
         notices: Vec::new(),
         history: Vec::new(),
         hist: 0,
@@ -172,6 +177,13 @@ impl App {
                     self.notices.push(format!("{}: {e}", path.display()));
                 }
                 Err(_) => {}
+            }
+        }
+        // bat finished: swap highlighted lines in if the quick view still shows that file
+        while let Ok((key, skip, lines)) = self.bat_rx.try_recv() {
+            if let Some((_, l)) = self.preview.as_mut().filter(|(k, _)| *k == key) {
+                l.truncate(skip);
+                l.extend(lines);
             }
         }
         if matches!(self.mode, Mode::Normal) && !self.notices.is_empty() {

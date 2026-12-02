@@ -3,16 +3,14 @@ use crate::archive;
 use crate::panel::{Entry, Loc};
 use crate::ui::{human, perms, BLUE, OVERLAY, SUBTEXT, TEAL, TEXT};
 use crate::App;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
-use syntect::util::LinesWithEndings;
+use std::process::Command;
+use std::sync::mpsc::Sender;
 
 const MAX_READ: u64 = 64 * 1024;
 
@@ -26,12 +24,13 @@ pub fn lines(app: &mut App, h: usize) -> Vec<Line<'static>> {
     {
         return l.clone();
     }
-    let l = build(app, h);
+    let l = build(app, h, &key);
     app.preview = Some((key, l.clone()));
     l
 }
 
-fn build(app: &mut App, h: usize) -> Vec<Line<'static>> {
+fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
+    let tx = app.bat_tx.clone();
     let p = &app.panels[app.active];
     let e = p.current().expect("checked by caller");
     let mut out = vec![header(e), Line::default()];
@@ -69,7 +68,11 @@ fn build(app: &mut App, h: usize) -> Vec<Line<'static>> {
                     None => out.push(dim("reading archive…")),
                 }
             } else {
-                out.extend(file(&path, &e.name, h));
+                let skip = out.len(); // header lines stay; bat replaces what follows
+                out.extend(file(&path, h));
+                if bat_available() && !out.last().is_some_and(is_hex) {
+                    bat(path, h, skip, key.to_string(), tx);
+                }
             }
         }
     }
@@ -100,7 +103,8 @@ fn listing(entries: &[Entry], h: usize) -> Vec<Line<'static>> {
     out
 }
 
-fn file(path: &Path, name: &str, h: usize) -> Vec<Line<'static>> {
+/// Plain text right away; bat's colored version replaces it when ready (see `bat`).
+fn file(path: &Path, h: usize) -> Vec<Line<'static>> {
     let mut buf = Vec::new();
     if let Err(e) = File::open(path).and_then(|f| f.take(MAX_READ).read_to_end(&mut buf)) {
         return vec![dim(&e.to_string())];
@@ -108,7 +112,11 @@ fn file(path: &Path, name: &str, h: usize) -> Vec<Line<'static>> {
     if buf.iter().take(8192).any(|&b| b == 0) {
         return hex(&buf, h);
     }
-    highlight(&String::from_utf8_lossy(&buf), name, h)
+    String::from_utf8_lossy(&buf).lines().take(h).map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(TEXT))).collect()
+}
+
+fn is_hex(l: &Line) -> bool {
+    l.spans.first().is_some_and(|s| s.content.starts_with("0000"))
 }
 
 fn hex(buf: &[u8], h: usize) -> Vec<Line<'static>> {
@@ -127,38 +135,92 @@ fn hex(buf: &[u8], h: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn syntax() -> &'static (SyntaxSet, Theme) {
-    static S: OnceLock<(SyntaxSet, Theme)> = OnceLock::new();
-    S.get_or_init(|| {
-        let mut themes = ThemeSet::load_defaults().themes;
-        (SyntaxSet::load_defaults_newlines(), themes.remove("base16-mocha.dark").expect("bundled theme"))
-    })
+fn bat_available() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| Command::new("bat").arg("--version").output().is_ok_and(|o| o.status.success()))
 }
 
-fn highlight(text: &str, name: &str, h: usize) -> Vec<Line<'static>> {
-    let (ss, theme) = syntax();
-    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or(name);
-    let first = text.lines().next().unwrap_or("");
-    let syn = ss
-        .find_syntax_by_extension(ext)
-        .or_else(|| ss.find_syntax_by_first_line(first))
-        .unwrap_or_else(|| ss.find_syntax_plain_text());
-    let mut hl = HighlightLines::new(syn, theme);
-    LinesWithEndings::from(text)
-        .take(h)
-        .map(|line| match hl.highlight_line(line, ss) {
-            Ok(ranges) => Line::from(
-                ranges
-                    .into_iter()
-                    .map(|(st, s)| {
-                        let c = st.foreground;
-                        Span::styled(s.trim_end_matches(['\n', '\r']).replace('\t', "    "), Style::new().fg(Color::Rgb(c.r, c.g, c.b)))
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-            Err(_) => Line::raw(line.trim_end().replace('\t', "    ")),
+/// Highlight with the user's own bat (their theme and config) on a thread. The result goes
+/// back with the cache key; the main loop swaps it in if the cursor is still on that file.
+/// `skip` = header lines already in the preview, kept as they are.
+fn bat(path: std::path::PathBuf, h: usize, skip: usize, key: String, tx: Sender<(String, usize, Vec<Line<'static>>)>) {
+    std::thread::spawn(move || {
+        let out = Command::new("bat")
+            .args(["--color=always", "--paging=never", "--style=plain", "--wrap=never", "--tabs=4"])
+            .arg(format!("--line-range=:{}", h.max(1)))
+            .arg(&path)
+            .env("COLORTERM", "truecolor")
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let _ = tx.send((key, skip, ansi_lines(&String::from_utf8_lossy(&o.stdout))));
+        }
+    });
+}
+
+/// Minimal SGR parser: enough for bat (24-bit/256/16 colors, bold, dim, italic, underline).
+pub fn ansi_lines(s: &str) -> Vec<Line<'static>> {
+    let mut st = Style::new(); // bat keeps styles open across lines
+    s.lines()
+        .map(|line| {
+            let mut spans = Vec::new();
+            let mut rest = line;
+            while let Some(i) = rest.find('\x1b') {
+                if i > 0 {
+                    spans.push(Span::styled(rest[..i].to_string(), st));
+                }
+                rest = &rest[i + 1..];
+                if let Some(r) = rest.strip_prefix('[') {
+                    let end = r.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(r.len());
+                    if r[end..].starts_with('m') {
+                        st = sgr(st, &r[..end]);
+                    }
+                    rest = &r[(end + 1).min(r.len())..];
+                }
+            }
+            if !rest.is_empty() {
+                spans.push(Span::styled(rest.to_string(), st));
+            }
+            Line::from(spans)
         })
         .collect()
+}
+
+fn sgr(mut st: Style, params: &str) -> Style {
+    let v: Vec<u8> = params.split(';').map(|x| x.parse().unwrap_or(0)).collect();
+    let mut i = 0;
+    while i < v.len() {
+        match v[i] {
+            0 => st = Style::new(),
+            1 => st = st.add_modifier(Modifier::BOLD),
+            2 => st = st.add_modifier(Modifier::DIM),
+            3 => st = st.add_modifier(Modifier::ITALIC),
+            4 => st = st.add_modifier(Modifier::UNDERLINED),
+            22 => st = st.remove_modifier(Modifier::BOLD | Modifier::DIM),
+            23 => st = st.remove_modifier(Modifier::ITALIC),
+            24 => st = st.remove_modifier(Modifier::UNDERLINED),
+            39 => st.fg = None,
+            n @ 30..=37 => st = st.fg(Color::Indexed(n - 30)),
+            n @ 90..=97 => st = st.fg(Color::Indexed(n - 90 + 8)),
+            c @ (38 | 48) => {
+                let color = match v.get(i + 1) {
+                    Some(2) if i + 4 < v.len() => Some((Color::Rgb(v[i + 2], v[i + 3], v[i + 4]), 4)),
+                    Some(5) if i + 2 < v.len() => Some((Color::Indexed(v[i + 2]), 2)),
+                    _ => None,
+                };
+                if let Some((col, used)) = color {
+                    if c == 38 {
+                        st = st.fg(col); // backgrounds ignored: keep the terminal's
+                    }
+                    i += used;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    st
 }
 
 #[cfg(test)]
@@ -175,19 +237,24 @@ mod tests {
     }
 
     #[test]
-    fn highlights_rust() {
-        let l = highlight("fn main() {\n\tlet x = 1;\n}\n", "main.rs", 10);
-        assert_eq!(l.len(), 3);
-        assert!(l[0].spans.len() > 1, "expected several colored spans");
-        let s: String = l[1].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(s, "    let x = 1;");
+    fn parses_bat_ansi() {
+        let l = ansi_lines("\x1b[38;2;203;166;247mfn\x1b[0m main\x1b[1;38;5;12m()\x1b[0m\nplain");
+        assert_eq!(l.len(), 2);
+        let sp = &l[0].spans;
+        assert_eq!(sp[0].content, "fn");
+        assert_eq!(sp[0].style.fg, Some(Color::Rgb(203, 166, 247)));
+        assert_eq!(sp[1].content, " main");
+        assert_eq!(sp[1].style.fg, None);
+        assert_eq!(sp[2].style.fg, Some(Color::Indexed(12)));
+        assert!(sp[2].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(l[1].spans[0].content, "plain");
     }
 
     #[test]
     fn binary_detected() {
         let t = crate::ops::tmp("pv");
         std::fs::write(t.join("b"), [0u8, 1, 2]).unwrap();
-        let l = file(&t.join("b"), "b", 5);
+        let l = file(&t.join("b"), 5);
         let s: String = l[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(s.starts_with("00000000"));
         std::fs::remove_dir_all(&t).unwrap();

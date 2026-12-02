@@ -20,9 +20,13 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 - `src/ops.rs` — local file operations (copy/move/delete) with progress + cancel.
 - `src/shell.rs` — suspend TUI, run commands, Ctrl-O subshell with cwd follow.
 - `src/ui.rs` — drawing, Catppuccin Mocha palette.
+- `src/jobs.rs` — background jobs: thread + atomic progress + done channel.
+- `src/archive.rs` — archive detect/index/list/extract/pack (untrusted input!).
+- `src/preview.rs` — quick view; async `bat` highlighting + ANSI parser, hex dump.
 
 ## Conventions
 - mc keybindings win; Esc+key == Alt+key. Don't steal mc keys for new features.
 - Never lose data: confirm overwrites/deletes, clean up partial files on cancel/error.
 - Archive entries are untrusted: reject absolute/`..` paths, never write through symlinks.
+- Commit per finished step on `main` (user asked for git); clear messages.
 - `shortcut:` comments mark known limits (list them with grep).

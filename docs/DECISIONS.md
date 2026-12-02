@@ -35,3 +35,10 @@ Append-only log. Format: number, date, decision, why.
     `base16-mocha.dark` theme, since there's no Catppuccin theme bundled). Binary files get a hex dump. Shows top of file only; F3 for more.
 16. **Pack defaults to `.tar.gz`**; the format comes from the extension typed. With nothing selected (cursor on
     `..`) it packs the current directory itself.
+
+## Post-M2 feedback (2026-12-02)
+17. **Quick view highlights with the user's `bat`, falling back to plain text** (replaces syntect from #15).
+    It follows the user's own bat theme/config, highlights more languages, and the binary is smaller. bat runs on a thread:
+    plain text shows at once, then bat's ANSI output (parsed by a small SGR parser) replaces it if the
+    cursor is still on that file. Backgrounds from bat are ignored to keep the terminal's.
+18. **git repo, branch `main`.** `target/` ignored.

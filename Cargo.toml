@@ -9,7 +9,6 @@ chrono = "0.4.45"
 flate2 = "1.1.11"
 notify = "9.0.0"
 ratatui = "0.30.2"
-syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "parsing"] }
 tar = "0.4.46"
 xz2 = "0.1.7"
 zip = { version = "9.9.0", features = ["chrono"] }
