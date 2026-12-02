@@ -1,0 +1,28 @@
+# xc — context for Claude
+
+Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rust, ratatui 0.30
+(use `ratatui::crossterm`, no direct crossterm dep). Owner is a long-time NC/TC/mc user.
+
+## Build / test
+- `cargo` lives in `~/.cargo/bin` (rustup); in Claude's shell prefix `export PATH=$HOME/.cargo/bin:$PATH`.
+- `cargo test`, `cargo clippy`, `cargo build --release`.
+- Manual UI check: run inside tmux and `tmux capture-pane -p` (zsh: wrap `tmux send-keys` in a function,
+  zsh doesn't word-split variables).
+
+## Docs to keep current
+- `PLAN.md` — milestones and key map (what's done ✅).
+- `docs/DECISIONS.md` — numbered decision log; append, don't rewrite history.
+- `docs/M<n>.md` — spec + progress checklist for the milestone in flight.
+
+## Layout
+- `src/main.rs` — App, event loop, key handling, dialogs (Mode/Act).
+- `src/panel.rs` — Panel: location, listing, sort, selection, quick search.
+- `src/ops.rs` — local file operations (copy/move/delete) with progress + cancel.
+- `src/shell.rs` — suspend TUI, run commands, Ctrl-O subshell with cwd follow.
+- `src/ui.rs` — drawing, Catppuccin Mocha palette.
+
+## Conventions
+- mc keybindings win; Esc+key == Alt+key. Don't steal mc keys for new features.
+- Never lose data: confirm overwrites/deletes, clean up partial files on cancel/error.
+- Archive entries are untrusted: reject absolute/`..` paths, never write through symlinks.
+- `shortcut:` comments mark known limits (list them with grep).

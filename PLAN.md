@@ -1,0 +1,49 @@
+# xc — plan
+
+Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + ratatui + tokio.
+
+## Principles
+- mc keybindings by default; muscle memory beats config.
+- Every function key also works as Esc+digit (Esc 1..0).
+- Never block the UI: dir reads and file ops are async tasks.
+- Reuse system tools where they're better (ssh, $EDITOR, $PAGER, zoxide, fd).
+- Theme: Catppuccin (Mocha default; Latte/Frappé/Macchiato selectable).
+
+## Architecture
+- `Vfs` trait: list, stat, read stream, write stream, mkdir, rename, remove.
+  Backends: `local`, `archive` (zip, tar, tar.gz/xz/zst; read-only), `sftp`.
+- Panel = (vfs backend, path, listing, cursor, selection, sort).
+- Copy/move engine works on any pair of backends (local↔sftp, archive→local…).
+- Task manager: background jobs with progress, cancel, error prompts.
+
+## Command line
+- `$SHELL -c` in the active panel's dir; TUI suspends, waits for a key, refreshes.
+- Ctrl-O: interactive `$SHELL` in cwd; on exit the panel follows the shell's final dir.
+- Remote (sftp) panel: command runs on the host via `ssh host 'cd <dir> && <cmd>'`.
+- Archive panel: command runs in the dir that contains the archive.
+- Alt-Enter (Ctrl-Enter where the terminal sends it): insert name; Alt-A / Alt-Shift-A: insert path.
+
+## Keys (beyond mc defaults)
+- Sort (Total Commander style, repeat = reverse): Ctrl-F3 name, Ctrl-F4 ext,
+  Ctrl-F5 mtime, Ctrl-F6 size. Sort popup on F9 (Esc 9) for terminals that eat Ctrl-F*.
+- Quick search: Ctrl-S / Alt-S (mc). Alt-P/Alt-N = command history (mc), Alt-A = put path.
+- Pack selection/current dir: Alt-F5 (Total Commander) → dialog with target name; format from extension
+  (.zip, .tar.gz, .tar.xz, .tar.zst). Default target: other panel.
+- Enter on archive = browse inside. F5 out of it = extract.
+- Ctrl-Q quick view (replaces the other panel). Alt-J jobs list (Del cancels). Alt-K key bar.
+- SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.
+
+## Milestones
+1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, +, -, *),
+   F3 view, F4 edit, F5 copy, F6 move, F7 mkdir, F8 delete, F10 quit, command line,
+   Ctrl-O, sort keys, Esc+digit, Catppuccin, `notify` auto-refresh. Local fs only; all fs access lives in ops.rs + panel.rs, to become the Vfs trait in M2.
+2. ✅ **Async + archives** — task manager with progress, quick view (Ctrl-Q: text w/ syntax
+   highlight, dir tree, archive listing, metadata), archive backend, pack (Alt-F5).
+3. **SFTP** — via `openssh-sftp-client` (uses system ssh: config, agent, ProxyJump, ControlMaster).
+4. **Extras** — oil-style bulk rename in $EDITOR, fuzzy jump (zoxide/fd), hotlist (Ctrl-\),
+   dir compare, TOML config for keys/colors, user menu (F2).
+
+## Not doing (for now)
+- Image previews.
+- Writing into archives (pack/extract only).
+- mc's persistent live subshell.

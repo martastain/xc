@@ -1,0 +1,96 @@
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
+use ratatui::crossterm::{execute, terminal::disable_raw_mode};
+use ratatui::DefaultTerminal;
+use std::io::{stdout, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::{env, fs};
+
+pub fn shell() -> String {
+    env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+}
+
+/// Leave the TUI, run `f` on the normal screen, come back.
+pub fn suspend<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> T) -> T {
+    ratatui::restore();
+    let r = f();
+    let _ = enable_raw_mode();
+    let _ = execute!(stdout(), EnterAlternateScreen);
+    let _ = term.clear();
+    r
+}
+
+/// Run a command line through $SHELL in `dir`, then wait for a key like mc does.
+pub fn run(cmd: &str, dir: &Path) {
+    println!("{}$ {cmd}", dir.display());
+    if let Err(e) = Command::new(shell()).arg("-c").arg(cmd).current_dir(dir).status() {
+        println!("xc: {e}");
+    }
+    print!("\n\x1b[2mPress any key to continue...\x1b[0m");
+    let _ = stdout().flush();
+    let _ = enable_raw_mode();
+    loop {
+        if let Ok(Event::Key(k)) = event::read()
+            && k.kind == KeyEventKind::Press {
+                break;
+            }
+    }
+    let _ = disable_raw_mode();
+    println!();
+}
+
+pub fn open_with(var: &str, fallback: &str, file: &Path, dir: &Path) {
+    let prog = env::var(var).unwrap_or_else(|_| fallback.into());
+    // $EDITOR may carry args ("nvim -u x"), so let the shell split it
+    let _ = Command::new("/bin/sh").arg("-c").arg(format!("{prog} \"$1\"")).arg("sh").arg(file).current_dir(dir).status();
+}
+
+/// Ctrl-O: interactive shell in `dir`. Returns the dir the shell was in when it exited
+/// (bash, zsh and fish; other shells just run and the panel stays put).
+pub fn subshell(dir: &Path) -> Option<PathBuf> {
+    let sh = shell();
+    let tmp = env::temp_dir().join(format!("xc-{}", std::process::id()));
+    fs::create_dir_all(&tmp).ok()?;
+    let cwdf = tmp.join("cwd");
+    let q = format!("'{}'", cwdf.display()); // shortcut: assumes TMPDIR has no single quote
+    let mut cmd = Command::new(&sh);
+    cmd.current_dir(dir);
+    match Path::new(&sh).file_name()?.to_str()? {
+        "bash" => {
+            let rc = tmp.join("bashrc");
+            fs::write(&rc, format!("[ -f ~/.bashrc ] && . ~/.bashrc\ntrap 'pwd > {q}' EXIT\n")).ok()?;
+            cmd.arg("--rcfile").arg(rc);
+        }
+        "zsh" => {
+            // Point ZDOTDIR at our dir, source the user's files from there, add an exit hook.
+            // The user's .zshenv may itself move ZDOTDIR (common), so remember where it went.
+            let user = env::var("ZDOTDIR").unwrap_or_else(|_| env::var("HOME").unwrap_or_default());
+            fs::write(
+                tmp.join(".zshenv"),
+                "__xc_tmp=$ZDOTDIR; ZDOTDIR=$XC_ZDOTDIR\n\
+                 [ -f \"$ZDOTDIR/.zshenv\" ] && . \"$ZDOTDIR/.zshenv\"\n\
+                 XC_ZDOTDIR=$ZDOTDIR; ZDOTDIR=$__xc_tmp; unset __xc_tmp\n",
+            )
+            .ok()?;
+            fs::write(
+                tmp.join(".zshrc"),
+                format!(
+                    "ZDOTDIR=$XC_ZDOTDIR\n\
+                     [ -f \"$ZDOTDIR/.zshrc\" ] && . \"$ZDOTDIR/.zshrc\"\n\
+                     __xc_cwd() {{ pwd >| {q} }}\nzshexit_functions+=(__xc_cwd)\n"
+                ),
+            )
+            .ok()?;
+            cmd.env("ZDOTDIR", &tmp).env("XC_ZDOTDIR", user);
+        }
+        "fish" => {
+            cmd.arg("-C").arg(format!("function __xc_cwd --on-event fish_exit; pwd > {q}; end"));
+        }
+        _ => {}
+    }
+    let _ = cmd.status();
+    let out = fs::read_to_string(&cwdf).ok().map(|s| PathBuf::from(s.trim_end_matches('\n')));
+    let _ = fs::remove_dir_all(&tmp);
+    out
+}

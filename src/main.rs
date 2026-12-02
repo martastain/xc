@@ -1,0 +1,684 @@
+mod archive;
+mod jobs;
+mod ops;
+mod panel;
+mod preview;
+mod shell;
+mod ui;
+
+use notify::{EventKind, RecursiveMode, Watcher};
+use archive::Index;
+use jobs::Jobs;
+use panel::{Loc, Panel, SortKey};
+use ratatui::text::Line;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::DefaultTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use std::{env, fs};
+
+const HELP: &str = "\
+F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
+F7 mkdir     F8 delete   F9 sort     F10 quit    Esc+digit = F-key
+Tab other panel   Enter open/run   Ctrl-PgUp parent dir
+Ins / Ctrl-T select   + select glob   - unselect glob   * invert
+Ctrl-S / Alt-S quick search (again = next)
+Ctrl-F3 name  Ctrl-F4 ext  Ctrl-F5 time  Ctrl-F6 size (again = reverse)
+Ctrl-O shell (panel follows its cwd)   Ctrl-R reload   Ctrl-U swap panels
+Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
+Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
+Alt-K toggle key bar           Esc+key = Alt+key
+Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse";
+
+pub enum Act {
+    Copy(Vec<PathBuf>),
+    Move(Vec<PathBuf>),
+    Delete(Vec<PathBuf>),
+    Mkdir,
+    Tag(bool),
+    Pack(PathBuf, Vec<PathBuf>), // base dir, sources
+    Then(Box<dyn FnOnce(&mut App)>),
+}
+
+pub enum Mode {
+    Normal,
+    Input { title: String, text: String, act: Act },
+    Confirm { msg: String, act: Act },
+    Message(String),
+    Sort { sel: usize },
+    Jobs { sel: usize },
+}
+
+pub struct App {
+    pub panels: [Panel; 2],
+    pub active: usize,
+    pub cmd: String,
+    pub cmd_cur: usize, // byte index into cmd
+    pub mode: Mode,
+    pub show_keybar: bool,
+    pub jobs: Jobs,
+    pub quick_view: bool,
+    pub preview: Option<(String, Vec<Line<'static>>)>, // (cache key, lines)
+    pub pending_enter: Option<(usize, PathBuf)>,        // panel waiting for an archive index
+    pub indexes: HashMap<PathBuf, Arc<Index>>,
+    indexing: HashSet<PathBuf>,
+    ix_tx: mpsc::Sender<(PathBuf, std::io::Result<Index>)>,
+    ix_rx: mpsc::Receiver<(PathBuf, std::io::Result<Index>)>,
+    notices: Vec<String>,
+    history: Vec<String>,
+    hist: usize,
+    esc: Option<Instant>,
+    quit: bool,
+}
+
+fn main() -> std::io::Result<()> {
+    let cwd = env::current_dir().unwrap_or_else(|_| "/".into());
+    let (ix_tx, ix_rx) = mpsc::channel();
+    let mut app = App {
+        panels: [Panel::new(cwd.clone()), Panel::new(cwd)],
+        active: 0,
+        cmd: String::new(),
+        cmd_cur: 0,
+        mode: Mode::Normal,
+        show_keybar: false,
+        jobs: Jobs::new(),
+        quick_view: false,
+        preview: None,
+        pending_enter: None,
+        indexes: HashMap::new(),
+        indexing: HashSet::new(),
+        ix_tx,
+        ix_rx,
+        notices: Vec::new(),
+        history: Vec::new(),
+        hist: 0,
+        esc: None,
+        quit: false,
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(tx).ok();
+    let mut watched: Vec<PathBuf> = Vec::new();
+
+    let mut term = ratatui::init();
+    while !app.quit {
+        let want: Vec<PathBuf> = app.panels.iter().map(|p| p.loc.shell_dir()).collect();
+        if want != watched {
+            if let Some(w) = watcher.as_mut() {
+                for d in &watched {
+                    let _ = w.unwatch(d);
+                }
+                for d in &want {
+                    let _ = w.watch(d, RecursiveMode::NonRecursive);
+                }
+            }
+            watched = want;
+        }
+        term.draw(|f| ui::draw(f, &mut app))?;
+        if event::poll(Duration::from_millis(250))?
+            && let Event::Key(k) = event::read()?
+                && k.kind == KeyEventKind::Press {
+                    app.key(k, &mut term);
+                }
+        // our own read_dir triggers Access events; ignore those or we'd reload forever
+        let dirty = rx.try_iter().any(|e| e.is_ok_and(|e| !matches!(e.kind, EventKind::Access(_))));
+        if dirty {
+            app.reload_all();
+        }
+        app.background();
+    }
+    ratatui::restore();
+    Ok(())
+}
+
+impl App {
+    fn panel(&mut self) -> &mut Panel {
+        &mut self.panels[self.active]
+    }
+
+    fn reload_all(&mut self) {
+        self.panels.iter_mut().for_each(Panel::reload);
+    }
+
+    /// Collect finished jobs and archive indexes; surface errors once no dialog is open.
+    fn background(&mut self) {
+        let done = self.jobs.poll();
+        if !done.is_empty() {
+            self.reload_all();
+        }
+        for (title, errs) in done.into_iter().filter(|(_, e)| !e.is_empty()) {
+            let more = if errs.len() > 12 { format!("\n… and {} more", errs.len() - 12) } else { String::new() };
+            self.notices.push(format!("{title}:\n{}{more}", errs[..errs.len().min(12)].join("\n")));
+        }
+        while let Ok((path, r)) = self.ix_rx.try_recv() {
+            self.indexing.remove(&path);
+            let waiting = self.pending_enter.as_ref().is_some_and(|(_, p)| *p == path);
+            match r {
+                Ok(ix) => {
+                    let ix = Arc::new(ix);
+                    self.indexes.insert(path, ix.clone());
+                    if let Some((i, _)) = self.pending_enter.take().filter(|_| waiting) {
+                        if let Err(e) = self.panels[i].cd(Loc::Archive(ix.clone(), PathBuf::new())) {
+                            self.notices.push(format!("archive: {e}"));
+                        } else if ix.unsafe_skipped > 0 {
+                            self.notices.push(format!("{} unsafe entries (absolute or ../ paths) hidden", ix.unsafe_skipped));
+                        }
+                    }
+                }
+                Err(e) if waiting => {
+                    self.pending_enter = None;
+                    self.notices.push(format!("{}: {e}", path.display()));
+                }
+                Err(_) => {}
+            }
+        }
+        if matches!(self.mode, Mode::Normal) && !self.notices.is_empty() {
+            self.mode = Mode::Message(self.notices.remove(0));
+        }
+    }
+
+    /// Cached index if the archive hasn't changed since, otherwise start reading it.
+    pub fn index(&mut self, path: &Path) -> Option<Arc<Index>> {
+        let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Some(ix) = self.indexes.get(path).filter(|ix| Some(ix.mtime) == mtime) {
+            return Some(ix.clone());
+        }
+        if self.indexing.insert(path.to_path_buf()) {
+            let (tx, path) = (self.ix_tx.clone(), path.to_path_buf());
+            std::thread::spawn(move || {
+                let r = Index::read(&path);
+                let _ = tx.send((path, r));
+            });
+        }
+        None
+    }
+
+    fn open_archive(&mut self, path: PathBuf) {
+        match self.index(&path) {
+            Some(ix) => self.cd_result(|p| p.cd(Loc::Archive(ix, PathBuf::new()))),
+            None => self.pending_enter = Some((self.active, path)),
+        }
+    }
+
+    fn read_only(&mut self) {
+        self.mode = Mode::Message("archive is read-only (F5 copies files out of it)".into());
+    }
+
+    fn key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Normal => self.key_normal(k, term),
+            Mode::Message(_) => {}
+            Mode::Confirm { msg, act } => match k.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.exec(act, String::new()),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
+                _ => self.mode = Mode::Confirm { msg, act },
+            },
+            Mode::Input { title, mut text, act } => {
+                match k.code {
+                    KeyCode::Enter => return self.exec(act, text),
+                    KeyCode::Esc => return,
+                    KeyCode::Backspace => drop(text.pop()),
+                    KeyCode::Char('u') if ctrl => text.clear(),
+                    KeyCode::Char(c) if !ctrl => text.push(c),
+                    _ => {}
+                }
+                self.mode = Mode::Input { title, text, act };
+            }
+            Mode::Jobs { mut sel } => {
+                match k.code {
+                    KeyCode::Up => sel = sel.saturating_sub(1),
+                    KeyCode::Down => sel += 1,
+                    KeyCode::Delete | KeyCode::F(8) | KeyCode::Char('c') => {
+                        if let Some(j) = self.jobs.list.get(sel) {
+                            j.p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Enter => return,
+                    _ => {}
+                }
+                if !self.jobs.list.is_empty() {
+                    self.mode = Mode::Jobs { sel: sel.min(self.jobs.list.len() - 1) };
+                }
+            }
+            Mode::Sort { mut sel } => {
+                let pick = match k.code {
+                    KeyCode::Up => {
+                        sel = sel.saturating_sub(1);
+                        None
+                    }
+                    KeyCode::Down => {
+                        sel = (sel + 1).min(ui::SORTS.len() - 1);
+                        None
+                    }
+                    KeyCode::Enter => Some(ui::SORTS[sel].0),
+                    KeyCode::Char('n') => Some(SortKey::Name),
+                    KeyCode::Char('e') => Some(SortKey::Ext),
+                    KeyCode::Char('t') => Some(SortKey::Mtime),
+                    KeyCode::Char('s') => Some(SortKey::Size),
+                    KeyCode::Esc => return,
+                    _ => None,
+                };
+                match pick {
+                    Some(key) => self.panel().set_sort(key),
+                    None => self.mode = Mode::Sort { sel },
+                }
+            }
+        }
+    }
+
+    fn key_normal(&mut self, k: KeyEvent, term: &mut DefaultTerminal) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+
+        // mc: Esc then a key = Alt+key (so Esc 5 = Alt-5 = F5, Esc . = Alt-.). Expires so a stray
+        // Esc doesn't hijack later typing; Esc Esc just cancels.
+        if let Some(t) = self.esc.take()
+            && t.elapsed() < Duration::from_millis(1500)
+            && !alt
+        {
+            if k.code == KeyCode::Esc {
+                return;
+            }
+            return self.key_normal(KeyEvent::new(k.code, k.modifiers | KeyModifiers::ALT), term);
+        }
+        if k.code == KeyCode::Esc {
+            self.esc = Some(Instant::now());
+            self.panel().search = None;
+            return;
+        }
+
+        if let Some(mut s) = self.panel().search.take() {
+            let p = self.panel();
+            match k.code {
+                KeyCode::Char('s') if ctrl || alt => {
+                    p.search_from(&s, p.cursor + 1);
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    s.push(c);
+                    if !p.search_from(&s, p.cursor) {
+                        s.pop(); // like mc: refuse a char that matches nothing
+                    }
+                }
+                KeyCode::Backspace => drop(s.pop()),
+                _ => return self.key_normal(k, term), // any other key leaves search and acts normally
+            }
+            p.search = Some(s);
+            return;
+        }
+
+        let h = self.panel().height as isize;
+        match k.code {
+            KeyCode::F(5) if alt => self.start_pack(),
+            KeyCode::F(n @ 3..=6) if ctrl => {
+                let key = [SortKey::Name, SortKey::Ext, SortKey::Mtime, SortKey::Size][n as usize - 3];
+                self.panel().set_sort(key);
+            }
+            KeyCode::F(n) if !ctrl && !alt => self.fkey(n, term),
+            KeyCode::Char(c @ '0'..='9') if alt => self.fkey(fnum(c), term),
+            KeyCode::Tab => self.active ^= 1,
+            KeyCode::Up => self.panel().move_by(-1),
+            KeyCode::Down => self.panel().move_by(1),
+            KeyCode::PageUp if ctrl => self.cd_result(|p| p.go_parent()),
+            KeyCode::PageUp => self.panel().move_by(1 - h),
+            KeyCode::PageDown => self.panel().move_by(h - 1),
+            KeyCode::Home => self.panel().cursor = 0,
+            KeyCode::End => self.panel().move_by(isize::MAX / 2),
+            KeyCode::Left => self.cmd_cur = prev_boundary(&self.cmd, self.cmd_cur),
+            KeyCode::Right => self.cmd_cur += self.cmd[self.cmd_cur..].chars().next().map_or(0, char::len_utf8),
+            KeyCode::Enter if alt || ctrl => {
+                if let Some(e) = self.panels[self.active].current().filter(|e| !e.is_up()) {
+                    let s = format!("{} ", quote(&e.name));
+                    self.insert(&s);
+                }
+            }
+            KeyCode::Enter if !self.cmd.trim().is_empty() => self.run_command(term),
+            KeyCode::Enter => self.open(term),
+            KeyCode::Backspace => {
+                let p = prev_boundary(&self.cmd, self.cmd_cur);
+                self.cmd.replace_range(p..self.cmd_cur, "");
+                self.cmd_cur = p;
+            }
+            KeyCode::Delete => {
+                if let Some(c) = self.cmd[self.cmd_cur..].chars().next() {
+                    self.cmd.replace_range(self.cmd_cur..self.cmd_cur + c.len_utf8(), "");
+                }
+            }
+            KeyCode::Insert => self.panel().toggle_tag(),
+            KeyCode::Char('t') if ctrl => self.panel().toggle_tag(),
+            KeyCode::Char('s') if ctrl || alt => self.panel().search = Some(String::new()),
+            KeyCode::Char('r') if ctrl => self.reload_all(),
+            KeyCode::Char('u') if ctrl => self.panels.swap(0, 1),
+            KeyCode::Char('o') if ctrl => {
+                let dir = self.panel().loc.shell_dir();
+                if let Some(d) = shell::suspend(term, || shell::subshell(&dir))
+                    && d != dir {
+                        self.cd_result(|p| p.cd(Loc::Local(d)));
+                    }
+                self.reload_all();
+            }
+            KeyCode::Char('w') if ctrl => {
+                let left = self.cmd[..self.cmd_cur].trim_end();
+                let start = left.rfind(' ').map_or(0, |i| i + 1);
+                self.cmd.replace_range(start..self.cmd_cur, "");
+                self.cmd_cur = start;
+            }
+            KeyCode::Char('k') if alt => self.show_keybar = !self.show_keybar,
+            KeyCode::Char('q') if ctrl => self.quick_view = !self.quick_view,
+            KeyCode::Char('j') if alt => match self.jobs.list.len() {
+                0 => self.mode = Mode::Message("no background jobs".into()),
+                _ => self.mode = Mode::Jobs { sel: 0 },
+            },
+            KeyCode::Char('.') if alt => {
+                let p = self.panel();
+                p.show_hidden = !p.show_hidden;
+                p.reload();
+            }
+            KeyCode::Char(c @ ('a' | 'A')) if alt => {
+                let i = if c == 'A' || k.modifiers.contains(KeyModifiers::SHIFT) { self.active ^ 1 } else { self.active };
+                let s = format!("{} ", quote(&self.panels[i].loc.shell_dir().display().to_string()));
+                self.insert(&s);
+            }
+            KeyCode::Char('p') if alt && self.hist > 0 => {
+                self.hist -= 1;
+                self.set_cmd(self.history[self.hist].clone());
+            }
+            KeyCode::Char('n') if alt => {
+                self.hist = (self.hist + 1).min(self.history.len());
+                self.set_cmd(self.history.get(self.hist).cloned().unwrap_or_default());
+            }
+            KeyCode::Char(c) if !ctrl && !alt => match c {
+                '+' if self.cmd.is_empty() => {
+                    self.mode = Mode::Input { title: " Select ".into(), text: "*".into(), act: Act::Tag(true) }
+                }
+                '-' if self.cmd.is_empty() => {
+                    self.mode = Mode::Input { title: " Unselect ".into(), text: "*".into(), act: Act::Tag(false) }
+                }
+                '*' if self.cmd.is_empty() => self.panel().invert_tags(),
+                _ => self.insert(c.encode_utf8(&mut [0; 4])),
+            },
+            _ => {}
+        }
+    }
+
+    fn fkey(&mut self, n: u8, term: &mut DefaultTerminal) {
+        let other = self.panels[self.active ^ 1].loc.shell_dir().display().to_string();
+        let other_arc = self.panels[self.active ^ 1].loc.is_archive();
+        let in_arc = self.panel().loc.is_archive();
+        let targets = self.panel().targets();
+        let what = what(&targets);
+        match n {
+            1 => self.mode = Mode::Message(HELP.into()),
+            3 | 4 => {
+                let p = &self.panels[self.active];
+                let Some(e) = p.current() else { return };
+                if e.is_dir {
+                    return self.open(term);
+                }
+                let (var, fb) = if n == 3 { ("PAGER", "less") } else { ("EDITOR", "vi") };
+                let (file, dir) = (p.loc.child(&e.os), p.loc.shell_dir());
+                match &p.loc {
+                    Loc::Local(_) => shell::suspend(term, || shell::open_with(var, fb, &file, &dir)),
+                    Loc::Archive(..) if n == 4 => return self.read_only(),
+                    Loc::Archive(ix, _) => {
+                        // shortcut: extracts synchronously (blocks on huge tar.gz); fine for viewing
+                        let tmp = env::temp_dir().join(format!("xc-view-{}", std::process::id()));
+                        let out = tmp.join(file.file_name().unwrap_or_default());
+                        let _ = fs::create_dir_all(&tmp);
+                        let errs = archive::extract(ix, &[(file, out.clone())], &jobs::Progress::default());
+                        if errs.is_empty() {
+                            shell::suspend(term, || shell::open_with(var, fb, &out, &dir));
+                        }
+                        let _ = fs::remove_dir_all(&tmp);
+                        if !errs.is_empty() {
+                            self.mode = Mode::Message(errs.join("\n"));
+                        }
+                    }
+                }
+                self.reload_all();
+            }
+            5 | 6 if other_arc || (n == 6 && in_arc) => self.read_only(),
+            7 | 8 if in_arc => self.read_only(),
+            5 | 6 if !targets.is_empty() => {
+                let (verb, act) = if n == 5 { ("Copy", Act::Copy(targets)) } else { ("Move", Act::Move(targets)) };
+                self.mode = Mode::Input { title: format!(" {verb} {what} to: "), text: other, act };
+            }
+            7 => self.mode = Mode::Input { title: " Make directory ".into(), text: String::new(), act: Act::Mkdir },
+            8 if !targets.is_empty() => self.mode = Mode::Confirm { msg: format!("Delete {what}?"), act: Act::Delete(targets) },
+            9 => {
+                let cur = self.panel().sort;
+                self.mode = Mode::Sort { sel: ui::SORTS.iter().position(|(k, _)| *k == cur).unwrap_or(0) };
+            }
+            10 => {
+                let msg = match self.jobs.list.len() {
+                    0 => "Quit xc?".into(),
+                    n => format!("{n} job(s) still running. Cancel them and quit?"),
+                };
+                self.mode = Mode::Confirm {
+                    msg,
+                    act: Act::Then(Box::new(|app| {
+                        app.jobs.cancel_all_and_wait();
+                        app.quit = true;
+                    })),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn exec(&mut self, act: Act, text: String) {
+        match act {
+            Act::Copy(srcs) | Act::Move(srcs) if text.trim().is_empty() => drop(srcs),
+            Act::Copy(srcs) => self.transfer(&srcs, &text, false),
+            Act::Move(srcs) => self.transfer(&srcs, &text, true),
+            Act::Then(f) => f(self),
+            Act::Delete(paths) => {
+                let title = format!("Delete {}", what(&paths));
+                self.panel().tagged.clear();
+                self.jobs.spawn(title, move |p| ops::delete(&paths, p));
+            }
+            Act::Pack(_, srcs) if text.trim().is_empty() => drop(srcs),
+            Act::Pack(base, srcs) => {
+                let out = self.resolve(&text);
+                let go = move |app: &mut App| {
+                    let title = format!("Pack {}", out.file_name().unwrap_or_default().to_string_lossy());
+                    app.panels[app.active].tagged.clear();
+                    app.jobs.spawn(title, move |p| archive::pack(&base, &srcs, &out, p));
+                };
+                if fs::symlink_metadata(self.resolve(&text)).is_ok() {
+                    self.mode = Mode::Confirm { msg: format!("{} exists. Overwrite?", text.trim()), act: Act::Then(Box::new(go)) };
+                } else {
+                    go(self);
+                }
+            }
+            Act::Mkdir if text.trim().is_empty() => {}
+            Act::Mkdir => {
+                let d = self.resolve(&text);
+                match fs::create_dir_all(&d) {
+                    Err(e) => self.mode = Mode::Message(format!("mkdir: {e}")),
+                    Ok(()) => {
+                        self.reload_all();
+                        if let Some(n) = d.file_name() {
+                            self.panel().select(&n.to_os_string());
+                        }
+                    }
+                }
+            }
+            Act::Tag(on) => self.panel().tag_glob(text.trim(), on),
+        }
+    }
+
+    fn start_pack(&mut self) {
+        let p = &self.panels[self.active];
+        let Loc::Local(dir) = &p.loc else { return self.read_only() };
+        let mut srcs = p.targets();
+        let mut base = dir.clone();
+        if srcs.is_empty() {
+            // nothing selected, cursor on "..": pack the current dir itself
+            srcs = vec![dir.clone()];
+            base = dir.parent().unwrap_or(Path::new("/")).to_path_buf();
+        }
+        let name = match srcs.as_slice() {
+            [one] => one.file_name().map_or("archive".into(), |n| n.to_string_lossy().into_owned()),
+            _ => dir.file_name().map_or("archive".into(), |n| n.to_string_lossy().into_owned()),
+        };
+        let other = &self.panels[self.active ^ 1].loc;
+        let to = if other.is_archive() { dir.clone() } else { other.shell_dir() };
+        self.mode = Mode::Input {
+            title: format!(" Pack {} to (.zip .tar.gz .tar.xz .tar.zst …): ", what(&srcs)),
+            text: to.join(format!("{name}.tar.gz")).display().to_string(),
+            act: Act::Pack(base, srcs),
+        };
+    }
+
+    fn transfer(&mut self, srcs: &[PathBuf], dest: &str, mv: bool) {
+        let dest = self.resolve(dest);
+        let pairs = match ops::plan(srcs, &dest) {
+            Err(e) => return self.mode = Mode::Message(e),
+            Ok(p) => p,
+        };
+        let n_conflicts = ops::conflicts(&pairs);
+        let title = format!("{} {}", if mv { "Move" } else { "Copy" }, what(srcs));
+        let ix = match &self.panel().loc {
+            Loc::Archive(ix, _) => Some(ix.clone()),
+            Loc::Local(_) => None,
+        };
+        let go = move |app: &mut App| {
+            app.panels[app.active].tagged.clear();
+            match ix {
+                Some(ix) => app.jobs.spawn(title.replacen("Copy", "Extract", 1), move |p| archive::extract(&ix, &pairs, p)),
+                None => app.jobs.spawn(title, move |p| ops::run(&pairs, mv, p)),
+            }
+        };
+        match n_conflicts {
+            0 => go(self),
+            n => self.mode = Mode::Confirm { msg: format!("{n} target(s) already exist. Overwrite?"), act: Act::Then(Box::new(go)) },
+        }
+    }
+
+    /// Enter on the panel: dirs open, executables run.
+    fn open(&mut self, term: &mut DefaultTerminal) {
+        let p = &self.panels[self.active];
+        match p.current() {
+            Some(e) if e.is_dir => self.cd_result(|p| p.enter()),
+            Some(e) if !p.loc.is_archive() && archive::detect(&e.name).is_some() => {
+                let path = p.loc.child(&e.os);
+                self.open_archive(path);
+            }
+            Some(e) if e.is_exec() && !p.loc.is_archive() => {
+                let (cmd, dir) = (format!("./{}", quote(&e.name)), p.loc.shell_dir());
+                shell::suspend(term, || shell::run(&cmd, &dir));
+                self.reload_all();
+            }
+            _ => {}
+        }
+    }
+
+    fn run_command(&mut self, term: &mut DefaultTerminal) {
+        let cmd = std::mem::take(&mut self.cmd);
+        self.cmd_cur = 0;
+        if self.history.last() != Some(&cmd) {
+            self.history.push(cmd.clone());
+        }
+        self.hist = self.history.len();
+        let t = cmd.trim();
+        if t == "cd" || t.starts_with("cd ") {
+            let arg = t[2..].trim().trim_matches(|c| c == '\'' || c == '"');
+            let target = match arg {
+                "" => PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into())),
+                "-" => match self.panel().prev.clone() {
+                    Some(d) => return self.cd_result(|p| p.cd(d)),
+                    None => return,
+                },
+                a => self.resolve(a),
+            };
+            return self.cd_result(|p| p.cd(Loc::Local(target)));
+        }
+        let dir = self.panel().loc.shell_dir();
+        shell::suspend(term, || shell::run(&cmd, &dir));
+        self.reload_all();
+    }
+
+    fn cd_result(&mut self, f: impl FnOnce(&mut Panel) -> std::io::Result<()>) {
+        if let Err(e) = f(self.panel()) {
+            self.mode = Mode::Message(format!("cd: {e}"));
+        }
+    }
+
+    /// `~` expansion, relative to the active panel, `.`/`..` folded.
+    fn resolve(&self, s: &str) -> PathBuf {
+        let s = s.trim();
+        let home = env::var("HOME").unwrap_or_default();
+        let p = match s.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => PathBuf::from(format!("{home}{rest}")),
+            _ => PathBuf::from(s),
+        };
+        normalize(&self.panels[self.active].loc.shell_dir().join(p))
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.cmd.insert_str(self.cmd_cur, s);
+        self.cmd_cur += s.len();
+    }
+
+    fn set_cmd(&mut self, s: String) {
+        self.cmd_cur = s.len();
+        self.cmd = s;
+    }
+}
+
+fn what(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => format!("\"{}\"", one.file_name().unwrap_or_default().to_string_lossy()),
+        v => format!("{} items", v.len()),
+    }
+}
+
+fn fnum(c: char) -> u8 {
+    if c == '0' { 10 } else { c as u8 - b'0' }
+}
+
+fn prev_boundary(s: &str, i: usize) -> usize {
+    s[..i].char_indices().last().map_or(0, |(j, _)| j)
+}
+
+/// Shell-quote a name only when it needs it.
+fn quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "._-+/@%:,=".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => drop(out.pop()),
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote("plain.txt"), "plain.txt");
+        assert_eq!(quote("my file"), "'my file'");
+        assert_eq!(quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn normalizing() {
+        assert_eq!(normalize(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
+        assert_eq!(normalize(Path::new("/..")), PathBuf::from("/"));
+    }
+}

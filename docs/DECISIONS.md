@@ -1,0 +1,37 @@
+# Decisions
+
+Append-only log. Format: number, date, decision, why.
+
+## M1 (2026-12-02)
+1. **Rust + ratatui, no tokio.** Same stack as yazi; std threads are enough for blocking fs syscalls.
+2. **Command line = `$SHELL -c` per command, Ctrl-O = interactive `$SHELL`.** No mc-style persistent
+   subshell. The panel follows the subshell's final cwd via an exit hook (bash rcfile, zsh ZDOTDIR shim,
+   fish `-C`).
+3. **`cd` is handled by xc**, not the shell, because it has to move the panel.
+4. **Keys: mc first.** Alt-P/N = history, Alt-S/Ctrl-S = quick search, Alt-A = put path. That pushed
+   the sort menu to F9 and pack to Alt-F5 (TC). Sorting = Ctrl-F3..F6 (TC), same key again reverses.
+5. **Overwrites are confirmed up front, top level only.** Files inside merged dirs are overwritten silently.
+6. **Catppuccin Mocha, hardcoded.** Other flavors come with the config file (M4).
+
+## Post-M1 feedback (2026-12-02)
+7. **Backspace never changes dir.** It deleted chars and then jumped up a dir once the line was empty. Use Ctrl-PgUp or `..`.
+8. **Esc+key == Alt+key in general** (mc semantics), not just Esc+digit. The pending Esc expires after 1.5s.
+9. **Keybar hidden by default**, Alt-K toggles it.
+
+## M2 (2026-12-02)
+10. **Location enum instead of a Vfs trait object.** `Loc::Local(path)` | `Loc::Archive(index, inner)`;
+    M3 adds `Loc::Sftp`. Three backends don't justify dyn dispatch; a match per operation is easier to read.
+11. **Archives are read-only and indexed in memory.** Entering an archive reads its whole index once
+    on a background thread. Listings come from the index; extraction re-reads the archive (tar is
+    sequential, so one pass extracts everything requested).
+12. **Codecs via crates, not system `tar`/`unzip`.** Parsing `tar -tv` output depends on the locale; crates give
+    exact metadata and progress. zip, tar, flate2, xz2, zstd, bzip2.
+13. **Background jobs = std thread + shared atomic progress + done channel.** Errors don't stop a job:
+    it skips and reports at the end (mc asks per error; that would block a background job).
+    Cancel removes the partial file. Quitting cancels running jobs and waits for them.
+14. **Own copy loop instead of `fs::copy`**, so we get byte progress and cancel. Keeps mode and mtime.
+    Gives up `copy_file_range`/reflink speed; revisit if copying on btrfs/xfs feels slow.
+15. **Quick view replaces the inactive panel** (TC/mc). Text is syntax-highlighted with syntect (bundled
+    `base16-mocha.dark` theme, since there's no Catppuccin theme bundled). Binary files get a hex dump. Shows top of file only; F3 for more.
+16. **Pack defaults to `.tar.gz`**; the format comes from the extension typed. With nothing selected (cursor on
+    `..`) it packs the current directory itself.

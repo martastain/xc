@@ -1,0 +1,16 @@
+[package]
+name = "xc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bzip2 = "0.6.1"
+chrono = "0.4.45"
+flate2 = "1.1.11"
+notify = "9.0.0"
+ratatui = "0.30.2"
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "parsing"] }
+tar = "0.4.46"
+xz2 = "0.1.7"
+zip = { version = "9.9.0", features = ["chrono"] }
+zstd = "0.14.5"
