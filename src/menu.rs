@@ -27,7 +27,7 @@ pub const TITLES: [&str; 5] = ["Left", "File", "Command", "Options", "Right"];
 
 /// Left and Right act on that panel (it becomes active first), like mc.
 const PANEL: &[Item] = &[
-    Item { label: "SFTP link…", key: "", cmd: Cmd::Sftp },
+    Item { label: "SFTP / rclone link…", key: "", cmd: Cmd::Sftp },
     Item { label: "Sort order…", key: "C-F3..F6", cmd: Cmd::Sort },
     key("Quick view", "C-q", KeyCode::Char('q'), C),
     key("Show hidden files", "M-.", KeyCode::Char('.'), A),

@@ -39,7 +39,8 @@ Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
 Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
-cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)";
+cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)
+cd remote:path for rclone remotes (S3, R2, Drive, …)";
 
 pub enum Act {
     Copy(Vec<PathBuf>),
@@ -227,7 +228,15 @@ impl App {
             Some(p) => format!("{dest}:{p}"),
             None => dest.clone(),
         };
-        let h = self.hosts.entry(key).or_insert_with(|| Arc::new(Host::new(dest, port))).clone();
+        // shortcut: a configured rclone remote wins over an ssh host of the same name; add a prefix if that bites
+        let h = match self.hosts.get(&key) {
+            Some(h) => h.clone(),
+            None => {
+                let h = Arc::new(if port.is_none() && sftp::rclone_remotes().contains(&dest) { Host::rclone(dest) } else { Host::new(dest, port) });
+                self.hosts.insert(key, h.clone());
+                h
+            }
+        };
         if !h.master_alive() && h.start_master(true).is_err() {
             let label = h.label();
             let r = shell::suspend(term, || {
@@ -423,7 +432,8 @@ impl App {
                             act: Act::Connect,
                         };
                     }
-                    KeyCode::Enter => return self.connect(term, hosts[sel].clone(), None, String::new()),
+                    // rclone remotes are listed as "name:"
+                    KeyCode::Enter => return self.connect(term, hosts[sel].trim_end_matches(':').into(), None, String::new()),
                     // type a letter to jump to the next host starting with it
                     KeyCode::Char(c) => {
                         if let Some(i) = (1..n).map(|i| (sel + i) % n).find(|&i| i > 0 && hosts[i].to_lowercase().starts_with(c.to_ascii_lowercase())) {
@@ -548,7 +558,11 @@ impl App {
             KeyCode::Char('r') if ctrl => self.reload_all(),
             KeyCode::Char('u') if ctrl => self.panels.swap(0, 1),
             KeyCode::Char('o') if ctrl => {
-                if let Loc::Sftp(h, dir) = self.panel().loc.clone() {
+                if let Loc::Sftp(h, _) = self.panel().loc.clone()
+                    && h.rclone
+                {
+                    self.mode = Mode::Message("no shell on an rclone remote".into());
+                } else if let Loc::Sftp(h, dir) = self.panel().loc.clone() {
                     let mut c = h.remote_cmd(&dir, None);
                     shell::suspend(term, || drop(c.status()));
                 } else {
@@ -745,6 +759,7 @@ impl App {
             menu::Cmd::Sftp => {
                 let mut hosts = vec!["Other host…".to_string()];
                 hosts.extend(menu::ssh_hosts());
+                hosts.extend(sftp::rclone_remotes().into_iter().map(|r| format!("{r}:")));
                 self.mode = Mode::Hosts { sel: 0, hosts };
             }
             menu::Cmd::Select(on) => {
@@ -932,7 +947,11 @@ impl App {
             };
             return self.go(self.active, target, None);
         }
-        if let Loc::Sftp(h, dir) = self.panel().loc.clone() {
+        if let Loc::Sftp(h, _) = self.panel().loc.clone()
+            && h.rclone
+        {
+            self.mode = Mode::Message("no shell on an rclone remote: commands only run locally or over ssh".into());
+        } else if let Loc::Sftp(h, dir) = self.panel().loc.clone() {
             let c = h.remote_cmd(&dir, Some(&cmd));
             let label = h.label();
             shell::suspend(term, || {

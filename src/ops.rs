@@ -223,18 +223,24 @@ mod tests {
         fs::remove_dir_all(&t).unwrap();
     }
 
-    fn tree_ops(src_ep: &Endpoint, dst_ep: &Endpoint, name: &str) {
+    /// `links`: whether the backend does symlinks (rclone doesn't).
+    fn tree_ops(src_ep: &Endpoint, dst_ep: &Endpoint, name: &str, links: bool) {
         let t = tmp(name);
         let src = t.join("src");
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("sub/f"), "hello").unwrap();
-        symlink("sub/f", src.join("link")).unwrap();
+        if links {
+            symlink("sub/f", src.join("link")).unwrap();
+        }
         let p = Progress::default();
 
         let dst = t.join("dst");
-        assert!(run(src_ep, dst_ep, &lplan(std::slice::from_ref(&src), &dst).unwrap(), false, &p).is_empty());
+        let e = run(src_ep, dst_ep, &lplan(std::slice::from_ref(&src), &dst).unwrap(), false, &p);
+        assert!(e.is_empty(), "{e:?}");
         assert_eq!(fs::read_to_string(dst.join("sub/f")).unwrap(), "hello");
-        assert_eq!(fs::read_link(dst.join("link")).unwrap(), PathBuf::from("sub/f"));
+        if links {
+            assert_eq!(fs::read_link(dst.join("link")).unwrap(), PathBuf::from("sub/f"));
+        }
         assert_eq!(p.bytes.load(Relaxed), 5);
         // SFTP v3 carries whole seconds
         let secs = |p: PathBuf| fs::metadata(p).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -254,7 +260,7 @@ mod tests {
 
     #[test]
     fn copy_move_delete_local() {
-        tree_ops(&Endpoint::Local, &Endpoint::Local, "tree");
+        tree_ops(&Endpoint::Local, &Endpoint::Local, "tree", true);
     }
 
     /// Same engine through real ssh to localhost (skipped when that doesn't work non-interactively).
@@ -273,11 +279,23 @@ mod tests {
         h.start_master(true).unwrap();
         assert!(h.master_alive());
         let remote = Endpoint::Sftp(h);
-        tree_ops(&Endpoint::Local, &remote, "up"); // upload, then remote rename/delete
-        tree_ops(&remote, &Endpoint::Local, "down"); // download (move = copy + remote delete)
-        tree_ops(&remote, &remote, "r2r");
+        tree_ops(&Endpoint::Local, &remote, "up", true); // upload, then remote rename/delete
+        tree_ops(&remote, &Endpoint::Local, "down", true); // download (move = copy + remote delete)
+        tree_ops(&remote, &remote, "r2r", true);
         let _ = std::process::Command::new("ssh").args(["-o", &format!("ControlPath={}", crate::sftp::ctl_path()), "-O", "exit", "localhost"])
             .stderr(std::process::Stdio::null()).status();
+    }
+
+    /// rclone remotes go through the same sftp client (`rclone serve sftp --stdio`); a local path needs no config.
+    #[test]
+    fn copy_move_delete_over_rclone() {
+        if std::process::Command::new(crate::sftp::rclone_bin()).arg("version").output().is_err() {
+            eprintln!("skipping: no rclone");
+            return;
+        }
+        let remote = Endpoint::Sftp(std::sync::Arc::new(crate::sftp::Host::rclone("/".into())));
+        tree_ops(&Endpoint::Local, &remote, "rc-up", false);
+        tree_ops(&remote, &Endpoint::Local, "rc-down", false);
     }
 
     #[test]

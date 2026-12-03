@@ -569,6 +569,17 @@ pub fn ssh_bin() -> String {
     std::env::var("XC_SSH").unwrap_or_else(|_| "ssh".into())
 }
 
+pub fn rclone_bin() -> String {
+    std::env::var("XC_RCLONE").unwrap_or_else(|_| "rclone".into())
+}
+
+/// Names from `rclone listremotes`, without the trailing ':'. Empty if rclone isn't installed.
+pub fn rclone_remotes() -> Vec<String> {
+    let out = Command::new(rclone_bin()).arg("listremotes").stderr(Stdio::null()).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    text.lines().filter_map(|l| l.trim().strip_suffix(':')).map(String::from).collect()
+}
+
 pub fn ctl_path() -> String {
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
     format!("{dir}/xc-%C")
@@ -577,12 +588,17 @@ pub fn ctl_path() -> String {
 pub struct Host {
     pub dest: String, // [user@]host, may be a ~/.ssh/config alias
     pub port: Option<u16>,
+    pub rclone: bool, // dest is an rclone remote, served by `rclone serve sftp --stdio`
     ui: Mutex<Option<Session>>, // session for listing and small ops from the UI side
 }
 
 impl Host {
     pub fn new(dest: String, port: Option<u16>) -> Host {
-        Host { dest, port, ui: Mutex::new(None) }
+        Host { dest, port, rclone: false, ui: Mutex::new(None) }
+    }
+
+    pub fn rclone(remote: String) -> Host {
+        Host { dest: remote, port: None, rclone: true, ui: Mutex::new(None) }
     }
 
     pub fn label(&self) -> String {
@@ -602,6 +618,9 @@ impl Host {
     }
 
     pub fn master_alive(&self) -> bool {
+        if self.rclone {
+            return true; // no master: each session is its own rclone process
+        }
         let mut c = self.ssh();
         c.args(["-O", "check", "--"]).arg(&self.dest);
         c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
@@ -630,6 +649,14 @@ impl Host {
     }
 
     pub fn session(&self) -> io::Result<Session> {
+        if self.rclone {
+            let mut c = Command::new(rclone_bin());
+            // remote names can't contain '/' or ':', so anything that does is already an rclone path (tests use "/")
+            let spec = if self.dest.contains(['/', ':']) { self.dest.clone() } else { format!("{}:", self.dest) };
+            // no dir cache: our jobs run in other rclone processes, the UI session must see their changes
+            c.args(["serve", "sftp", "--stdio", "--dir-cache-time", "0s"]).arg(spec);
+            return Session::spawn(c);
+        }
         let mut c = self.ssh();
         c.args(["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-s", "--"]).arg(&self.dest).arg("sftp");
         Session::spawn(c)

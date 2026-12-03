@@ -81,3 +81,10 @@ Append-only log. Format: number, date, decision, why.
     tty's foreground process group; after e.g. "command not found" it doesn't give it back, and xc got
     stopped ("suspended (tty output)", user had to `fg`). After each command/suspend xc calls
     `tcsetpgrp(stdin, getpgrp())` with SIGTTOU ignored. Adds the `libc` crate (already in the tree).
+31. **rclone remotes (S3, R2, GCS, Drive, …) via `rclone serve sftp --stdio <remote>:`.** The SFTP client
+    and the whole copy engine are reused unchanged; `Host` gets an `rclone` flag (no ControlMaster, each
+    session is its own rclone process). `cd name:path` opens a remote when `name` is in `rclone listremotes`;
+    that wins over an ssh host of the same name (shortcut). F9 "SFTP / rclone link…" lists remotes as `name:`.
+    `--dir-cache-time 0s`, because jobs run in other rclone processes and the panel must see their changes.
+    No command line / Ctrl-O there (no shell), no symlinks (rclone reports "operation unsupported").
+    Chosen over a native S3 client: ~60 lines instead of ~1000, more backends, rclone's S3-compat fixes.
