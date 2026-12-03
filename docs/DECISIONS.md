@@ -103,3 +103,11 @@ Append-only log. Format: number, date, decision, why.
     the stale listing, and says `⠋ loading host:/path` in the status line (loop ticks at 100 ms while
     loading). connect() no longer runs realpath on the UI thread: the typed path goes to the loader thread,
     which resolves it first. Still sync: starting the ssh ControlMaster (needs the terminal for prompts).
+35. **Dialogs: shared text input + buttons.** `input::TextInput` (text + byte cursor) is used by the command
+    line and every dialog field: Left/Right, Ctrl-Left/Right and Alt-B/F word jumps, Backspace/Delete,
+    Ctrl-W; dialogs also get Home/End, Ctrl-A/E/U/K (the command line leaves Home/End/Ctrl-U to the panel).
+    Fields scroll horizontally and use the real terminal cursor. Input/Confirm/Message dialogs draw mc-style
+    `[ OK ] [ Cancel ]` / `[ Yes ] [ No ]` buttons; the UI records their rects and a click sends the key the
+    button stands for (Enter/Esc/y/n), so there's still one code path per action. Confirm has button focus
+    (Tab/arrows; Enter activates the focused one, default Yes as in mc). Groundwork for the chmod/chown/
+    symlink dialogs, which will need multi-field focus (not built yet).

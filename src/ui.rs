@@ -1,6 +1,7 @@
 use crate::panel::{Panel, SortKey};
 use crate::{App, Mode};
 use chrono::{DateTime, Local};
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -49,8 +50,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // command line
     let loc = &app.panels[active].loc;
     let prompt = if loc.is_remote() { format!("{}$ ", loc.title()) } else { format!("{}$ ", tilde(&loc.shell_dir())) };
-    let x = cmd.x + (prompt.chars().count() + app.cmd[..app.cmd_cur].chars().count()) as u16;
-    f.render_widget(Line::from(vec![Span::styled(prompt, Style::new().fg(GREEN)), Span::styled(&app.cmd, Style::new().fg(TEXT))]), cmd);
+    let x = cmd.x + (prompt.chars().count() + app.cmd.col()) as u16;
+    f.render_widget(Line::from(vec![Span::styled(prompt, Style::new().fg(GREEN)), Span::styled(&app.cmd.text, Style::new().fg(TEXT))]), cmd);
     if matches!(app.mode, Mode::Normal) && app.panels[active].search.is_none() {
         f.set_cursor_position((x.min(cmd.right().saturating_sub(1)), cmd.y));
     }
@@ -202,7 +203,10 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
     f.render_widget(line, status);
 }
 
-fn draw_dialog(f: &mut Frame, app: &App) {
+fn draw_dialog(f: &mut Frame, app: &mut App) {
+    app.buttons.clear();
+    let mut input = None; // text field below the body
+    let mut buttons: Vec<(&str, KeyCode, bool)> = Vec::new(); // label, key it sends, focused
     let (title, body, color): (&str, Vec<Line>, Color) = match &app.mode {
         Mode::Normal => return,
         Mode::Menu { top, sel } => return draw_menu(f, *top, *sel),
@@ -225,17 +229,18 @@ fn draw_dialog(f: &mut Frame, app: &App) {
             v.push(hint("Enter connect · type a letter to jump · Esc cancel"));
             (" SFTP link (~/.ssh/config) ", v, LAVENDER)
         }
-        Mode::Input { title, text, .. } => (
-            title,
-            vec![Line::styled(format!("{text}▏"), Style::new().fg(TEXT).bg(SURFACE0)), Line::default(), hint("Enter ok · Esc cancel")],
-            LAVENDER,
-        ),
-        Mode::Confirm { msg, .. } => (" Confirm ", vec![Line::raw(msg.clone()), Line::default(), hint("[y]es · [n]o")], RED),
+        Mode::Input { title, text, .. } => {
+            input = Some(text);
+            buttons = vec![("OK", KeyCode::Enter, true), ("Cancel", KeyCode::Esc, false)];
+            (title, vec![], LAVENDER)
+        }
+        Mode::Confirm { msg, yes, .. } => {
+            buttons = vec![("Yes", KeyCode::Char('y'), *yes), ("No", KeyCode::Char('n'), !*yes)];
+            (" Confirm ", msg.lines().map(|l| Line::raw(l.to_string())).collect(), RED)
+        }
         Mode::Message(msg) => {
-            let mut v: Vec<Line> = msg.lines().map(|l| Line::raw(l.to_string())).collect();
-            v.push(Line::default());
-            v.push(hint("any key to close"));
-            (" xc ", v, BLUE)
+            buttons = vec![("OK", KeyCode::Enter, true)];
+            (" xc ", msg.lines().map(|l| Line::raw(l.to_string())).collect(), BLUE)
         }
         Mode::Jobs { sel } => {
             let mut v: Vec<Line> = app
@@ -265,7 +270,10 @@ fn draw_dialog(f: &mut Frame, app: &App) {
         }
     };
     let w = (f.area().width.saturating_sub(4)).min(70);
-    let h = (body.len() as u16 + 2).min(f.area().height);
+    // body (wrapped), field, blank, buttons
+    let body_h = body.iter().map(|l| (l.width() as u16).div_ceil(w.saturating_sub(2).max(1)).max(1)).sum::<u16>();
+    let extra = input.is_some() as u16 + if buttons.is_empty() { 0 } else { 2 };
+    let h = (body_h + extra + 2).min(f.area().height);
     let area = Rect { x: (f.area().width - w) / 2, y: (f.area().height - h) / 3, width: w, height: h };
     f.render_widget(Clear, area);
     let block = Block::bordered()
@@ -273,7 +281,37 @@ fn draw_dialog(f: &mut Frame, app: &App) {
         .border_style(Style::new().fg(color))
         .title(Span::styled(title.to_string(), Style::new().fg(color).add_modifier(Modifier::BOLD)))
         .style(Style::new().bg(MANTLE).fg(TEXT));
-    f.render_widget(Paragraph::new(body).block(block).wrap(Wrap { trim: false }), area);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [body_a, field_a, _, btn_a] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(input.is_some() as u16),
+        Constraint::Length(!buttons.is_empty() as u16),
+        Constraint::Length(!buttons.is_empty() as u16),
+    ])
+    .areas(inner);
+    f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), body_a);
+
+    if let Some(t) = input {
+        // scroll horizontally so the cursor stays inside the field
+        let fw = field_a.width.max(1) as usize;
+        let skip = (t.col() + 1).saturating_sub(fw);
+        let shown: String = t.text.chars().skip(skip).take(fw).collect();
+        f.render_widget(Paragraph::new(shown).style(Style::new().fg(TEXT).bg(SURFACE0)), field_a);
+        f.set_cursor_position((field_a.x + (t.col() - skip) as u16, field_a.y));
+    }
+
+    // [ OK ] [ Cancel ], centered; focused one highlighted. Rects are kept for mouse clicks.
+    let labels: Vec<String> = buttons.iter().map(|(l, _, _)| format!("[ {l} ]")).collect();
+    let total = labels.iter().map(|l| l.len() as u16 + 2).sum::<u16>().saturating_sub(2);
+    let mut x = btn_a.x + btn_a.width.saturating_sub(total) / 2;
+    for ((_, key, focused), label) in buttons.iter().zip(labels) {
+        let r = Rect { x, y: btn_a.y, width: label.len() as u16, height: 1 }.intersection(btn_a);
+        let st = if *focused { Style::new().fg(CRUST).bg(color).add_modifier(Modifier::BOLD) } else { Style::new().fg(SUBTEXT) };
+        f.render_widget(Paragraph::new(label).style(st), r);
+        app.buttons.push((r, *key));
+        x += r.width + 2;
+    }
 }
 
 fn draw_menu(f: &mut Frame, top: usize, sel: usize) {

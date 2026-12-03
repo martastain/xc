@@ -1,4 +1,5 @@
 mod archive;
+mod input;
 mod jobs;
 mod menu;
 mod ops;
@@ -11,6 +12,7 @@ mod vfs;
 
 use notify::{EventKind, RecursiveMode, Watcher};
 use archive::Index;
+use input::TextInput;
 use jobs::Jobs;
 use panel::{Loc, Panel, SortKey};
 use ratatui::text::Line;
@@ -55,8 +57,8 @@ pub enum Act {
 
 pub enum Mode {
     Normal,
-    Input { title: String, text: String, act: Act },
-    Confirm { msg: String, act: Act },
+    Input { title: String, text: TextInput, act: Act },
+    Confirm { msg: String, act: Act, yes: bool }, // yes: focus on [ Yes ]
     Message(String),
     Sort { sel: usize },
     Jobs { sel: usize },
@@ -70,8 +72,7 @@ type Load = (usize, u64, Loc, std::io::Result<Vec<panel::Entry>>, Option<OsStrin
 pub struct App {
     pub panels: [Panel; 2],
     pub active: usize,
-    pub cmd: String,
-    pub cmd_cur: usize, // byte index into cmd
+    pub cmd: TextInput,
     pub mode: Mode,
     pub show_keybar: bool,
     pub jobs: Jobs,
@@ -92,6 +93,7 @@ pub struct App {
     hist: usize,
     esc: Option<Instant>,
     last_click: Option<(Instant, usize, usize)>, // panel, row: for double-click
+    buttons: Vec<(ratatui::layout::Rect, KeyCode)>, // dialog buttons on screen: click = that key
     drag_tag: Option<bool>,                       // right-drag in progress: mark (true) or unmark rows passed
     quit: bool,
 }
@@ -104,8 +106,7 @@ fn main() -> std::io::Result<()> {
     let mut app = App {
         panels: [Panel::new(cwd.clone()), Panel::new(cwd)],
         active: 0,
-        cmd: String::new(),
-        cmd_cur: 0,
+        cmd: TextInput::default(),
         mode: Mode::Normal,
         show_keybar: false,
         jobs: Jobs::new(),
@@ -127,6 +128,7 @@ fn main() -> std::io::Result<()> {
         esc: None,
         last_click: None,
         drag_tag: None,
+        buttons: Vec::new(),
         quit: false,
     };
     let (tx, rx) = mpsc::channel();
@@ -386,23 +388,21 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.key_normal(k, term),
             Mode::Message(_) => {}
-            Mode::Confirm { msg, act } => match k.code {
-                KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.exec(act, String::new(), term),
-                KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
-                _ => self.mode = Mode::Confirm { msg, act },
+            Mode::Confirm { msg, act, yes } => match k.code {
+                KeyCode::Char('y' | 'Y') => self.exec(act, String::new(), term),
+                KeyCode::Enter if yes => self.exec(act, String::new(), term),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc | KeyCode::Enter => {}
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.mode = Mode::Confirm { msg, act, yes: !yes },
+                _ => self.mode = Mode::Confirm { msg, act, yes },
             },
             Mode::Input { title, mut text, act } => {
                 match k.code {
-                    KeyCode::Enter => return self.exec(act, text, term),
+                    KeyCode::Enter => return self.exec(act, text.text, term),
                     KeyCode::Esc => return,
-                    KeyCode::Backspace => drop(text.pop()),
-                    KeyCode::Char('u') if ctrl => text.clear(),
-                    KeyCode::Char(c) if !ctrl => text.push(c),
-                    _ => {}
+                    _ => drop(text.edit(&k, true)),
                 }
                 self.mode = Mode::Input { title, text, act };
             }
@@ -446,7 +446,7 @@ impl App {
                     KeyCode::Enter if sel == 0 => {
                         return self.mode = Mode::Input {
                             title: " SFTP link: host, host:path or sftp://user@host:port/path ".into(),
-                            text: String::new(),
+                            text: TextInput::default(),
                             act: Act::Connect,
                         };
                     }
@@ -550,26 +550,14 @@ impl App {
             KeyCode::PageDown => self.panel().move_by(h - 1),
             KeyCode::Home => self.panel().cursor = 0,
             KeyCode::End => self.panel().move_by(isize::MAX / 2),
-            KeyCode::Left => self.cmd_cur = prev_boundary(&self.cmd, self.cmd_cur),
-            KeyCode::Right => self.cmd_cur += self.cmd[self.cmd_cur..].chars().next().map_or(0, char::len_utf8),
             KeyCode::Enter if alt || ctrl => {
                 if let Some(e) = self.panels[self.active].current().filter(|e| !e.is_up()) {
                     let s = format!("{} ", quote(&e.name));
-                    self.insert(&s);
+                    self.cmd.insert(&s);
                 }
             }
-            KeyCode::Enter if !self.cmd.trim().is_empty() => self.run_command(term),
+            KeyCode::Enter if !self.cmd.text.trim().is_empty() => self.run_command(term),
             KeyCode::Enter => self.open(term),
-            KeyCode::Backspace => {
-                let p = prev_boundary(&self.cmd, self.cmd_cur);
-                self.cmd.replace_range(p..self.cmd_cur, "");
-                self.cmd_cur = p;
-            }
-            KeyCode::Delete => {
-                if let Some(c) = self.cmd[self.cmd_cur..].chars().next() {
-                    self.cmd.replace_range(self.cmd_cur..self.cmd_cur + c.len_utf8(), "");
-                }
-            }
             KeyCode::Insert => self.panel().toggle_tag(),
             KeyCode::Char('t') if ctrl => self.panel().toggle_tag(),
             KeyCode::Char('s') if ctrl || alt => self.panel().search = Some(String::new()),
@@ -593,12 +581,6 @@ impl App {
                 }
                 self.reload_all();
             }
-            KeyCode::Char('w') if ctrl => {
-                let left = self.cmd[..self.cmd_cur].trim_end();
-                let start = left.rfind(' ').map_or(0, |i| i + 1);
-                self.cmd.replace_range(start..self.cmd_cur, "");
-                self.cmd_cur = start;
-            }
             KeyCode::Char('k') if alt => self.show_keybar = !self.show_keybar,
             KeyCode::Char('q') if ctrl => self.quick_view = !self.quick_view,
             KeyCode::Char('j') if alt => match self.jobs.list.len() {
@@ -613,27 +595,27 @@ impl App {
             KeyCode::Char(c @ ('a' | 'A')) if alt => {
                 let i = if c == 'A' || k.modifiers.contains(KeyModifiers::SHIFT) { self.active ^ 1 } else { self.active };
                 let s = format!("{} ", quote(&self.panels[i].loc.address()));
-                self.insert(&s);
+                self.cmd.insert(&s);
             }
             KeyCode::Char('p') if alt && self.hist > 0 => {
                 self.hist -= 1;
-                self.set_cmd(self.history[self.hist].clone());
+                self.cmd.set(self.history[self.hist].clone());
             }
             KeyCode::Char('n') if alt => {
                 self.hist = (self.hist + 1).min(self.history.len());
-                self.set_cmd(self.history.get(self.hist).cloned().unwrap_or_default());
+                self.cmd.set(self.history.get(self.hist).cloned().unwrap_or_default());
             }
             KeyCode::Char(c) if !ctrl && !alt => match c {
-                '+' if self.cmd.is_empty() => {
-                    self.mode = Mode::Input { title: " Select ".into(), text: "*".into(), act: Act::Tag(true) }
+                '+' if self.cmd.text.is_empty() => {
+                    self.mode = Mode::Input { title: " Select ".into(), text: TextInput::new("*"), act: Act::Tag(true) }
                 }
-                '-' if self.cmd.is_empty() => {
-                    self.mode = Mode::Input { title: " Unselect ".into(), text: "*".into(), act: Act::Tag(false) }
+                '-' if self.cmd.text.is_empty() => {
+                    self.mode = Mode::Input { title: " Unselect ".into(), text: TextInput::new("*"), act: Act::Tag(false) }
                 }
-                '*' if self.cmd.is_empty() => self.panel().invert_tags(),
-                _ => self.insert(c.encode_utf8(&mut [0; 4])),
+                '*' if self.cmd.text.is_empty() => self.panel().invert_tags(),
+                _ => self.cmd.insert(c.encode_utf8(&mut [0; 4])),
             },
-            _ => {}
+            _ => drop(self.cmd.edit(&k, false)),
         }
     }
 
@@ -683,12 +665,12 @@ impl App {
             7 | 8 if in_arc => self.read_only(),
             5 | 6 if !targets.is_empty() => {
                 let (verb, act) = if n == 5 { ("Copy", Act::Copy(targets)) } else { ("Move", Act::Move(targets)) };
-                self.mode = Mode::Input { title: format!(" {verb} {what} to: "), text: other, act };
+                self.mode = Mode::Input { title: format!(" {verb} {what} to: "), text: TextInput::new(other), act };
             }
-            7 => self.mode = Mode::Input { title: " Make directory ".into(), text: String::new(), act: Act::Mkdir },
+            7 => self.mode = Mode::Input { title: " Make directory ".into(), text: TextInput::default(), act: Act::Mkdir },
             8 if !targets.is_empty() => {
                 let on = if self.panel().loc.is_remote() { format!(" on {}", self.panel().loc.title()) } else { String::new() };
-                self.mode = Mode::Confirm { msg: format!("Delete {what}{on}?"), act: Act::Delete(targets) }
+                self.mode = Mode::Confirm { yes: true, msg: format!("Delete {what}{on}?"), act: Act::Delete(targets) }
             }
             9 => self.mode = Mode::Menu { top: if self.active == 0 { 0 } else { 4 }, sel: 0 },
             10 => {
@@ -697,6 +679,7 @@ impl App {
                     n => format!("{n} job(s) still running. Cancel them and quit?"),
                 };
                 self.mode = Mode::Confirm {
+                    yes: true,
                     msg,
                     act: Act::Then(Box::new(|app| {
                         app.jobs.cancel_all_and_wait();
@@ -729,7 +712,7 @@ impl App {
                     app.jobs.spawn(title, move |p| archive::pack(&base, &srcs, &out, p));
                 };
                 if fs::symlink_metadata(self.resolve(&text)).is_ok() {
-                    self.mode = Mode::Confirm { msg: format!("{} exists. Overwrite?", text.trim()), act: Act::Then(Box::new(go)) };
+                    self.mode = Mode::Confirm { yes: true, msg: format!("{} exists. Overwrite?", text.trim()), act: Act::Then(Box::new(go)) };
                 } else {
                     go(self);
                 }
@@ -782,7 +765,7 @@ impl App {
             }
             menu::Cmd::Select(on) => {
                 let title = if on { " Select " } else { " Unselect " };
-                self.mode = Mode::Input { title: title.into(), text: "*".into(), act: Act::Tag(on) };
+                self.mode = Mode::Input { title: title.into(), text: TextInput::new("*"), act: Act::Tag(on) };
             }
             menu::Cmd::Invert => self.panel().invert_tags(),
         }
@@ -808,7 +791,7 @@ impl App {
         let to = if let Loc::Local(o) = other { o.clone() } else { dir.clone() };
         self.mode = Mode::Input {
             title: format!(" Pack {} to (.zip .tar.gz .tar.xz .tar.zst …): ", what(&srcs)),
-            text: to.join(format!("{name}.tar.gz")).display().to_string(),
+            text: TextInput::new(to.join(format!("{name}.tar.gz")).display().to_string()),
             act: Act::Pack(base, srcs),
         };
     }
@@ -842,7 +825,7 @@ impl App {
         };
         match n_conflicts {
             0 => go(self),
-            n => self.mode = Mode::Confirm { msg: format!("{n} target(s) already exist. Overwrite?"), act: Act::Then(Box::new(go)) },
+            n => self.mode = Mode::Confirm { yes: true, msg: format!("{n} target(s) already exist. Overwrite?"), act: Act::Then(Box::new(go)) },
         }
     }
 
@@ -850,6 +833,12 @@ impl App {
     /// wheel = move, header click = sort (again = reverse). Shift+drag still selects text in most terminals.
     fn mouse(&mut self, m: MouseEvent, term: &mut DefaultTerminal) {
         if !matches!(self.mode, Mode::Normal) {
+            let pos = ratatui::layout::Position::new(m.column, m.row);
+            if let MouseEventKind::Down(MouseButton::Left) = m.kind
+                && let Some(&(_, key)) = self.buttons.iter().find(|(r, _)| r.contains(pos))
+            {
+                self.key(KeyEvent::new(key, KeyModifiers::NONE), term);
+            }
             return;
         }
         if let (MouseEventKind::Drag(MouseButton::Right), Some(on)) = (m.kind, self.drag_tag) {
@@ -938,8 +927,7 @@ impl App {
     }
 
     fn run_command(&mut self, term: &mut DefaultTerminal) {
-        let cmd = std::mem::take(&mut self.cmd);
-        self.cmd_cur = 0;
+        let cmd = self.cmd.take();
         if self.history.last() != Some(&cmd) {
             self.history.push(cmd.clone());
         }
@@ -994,15 +982,6 @@ impl App {
         normalize(&self.panels[self.active].loc.shell_dir().join(p))
     }
 
-    fn insert(&mut self, s: &str) {
-        self.cmd.insert_str(self.cmd_cur, s);
-        self.cmd_cur += s.len();
-    }
-
-    fn set_cmd(&mut self, s: String) {
-        self.cmd_cur = s.len();
-        self.cmd = s;
-    }
 }
 
 /// F3/F4 on a remote file: download to temp, open locally, upload back if F4 changed it.
@@ -1044,10 +1023,6 @@ fn what(paths: &[PathBuf]) -> String {
 
 fn fnum(c: char) -> u8 {
     if c == '0' { 10 } else { c as u8 - b'0' }
-}
-
-fn prev_boundary(s: &str, i: usize) -> usize {
-    s[..i].char_indices().last().map_or(0, |(j, _)| j)
 }
 
 /// Shell-quote a name only when it needs it.
