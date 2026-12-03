@@ -58,6 +58,23 @@ pub fn open_with(var: &str, fallback: &str, file: &Path, dir: &Path) {
     let _ = Command::new("/bin/sh").arg("-c").arg(format!("{prog} \"$1\"")).arg("sh").arg(file).current_dir(dir).status();
 }
 
+pub fn has_display() -> bool {
+    env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// Enter on a file: hand it to the desktop's default app (xdg mime associations), don't wait.
+pub fn open_detached(file: &Path, dir: &Path) {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let child = Command::new("xdg-open").arg(file).current_dir(dir)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .process_group(0) // own group: our Ctrl-C/quit doesn't take the app down
+        .spawn();
+    if let Ok(mut c) = child {
+        std::thread::spawn(move || c.wait()); // reap; generic xdg-open waits for the app
+    }
+}
+
 /// Ctrl-O: interactive shell in `dir`. Returns the dir the shell was in when it exited
 /// (bash, zsh and fish; other shells just run and the panel stays put).
 pub fn subshell(dir: &Path) -> Option<PathBuf> {

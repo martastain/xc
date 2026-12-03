@@ -29,7 +29,7 @@ use std::{env, fs};
 const HELP: &str = "\
 F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
 F7 mkdir     F8 delete   F9 menu     F10 quit    Esc+digit = F-key
-Tab other panel   Enter open/run   Ctrl-PgUp parent dir
+Tab other panel   Enter open/run/xdg-open   Ctrl-PgUp parent dir
 Ins / Ctrl-T select   + select glob   - unselect glob   * invert
 Ctrl-S / Alt-S quick search (again = next)
 Ctrl-F3 name  Ctrl-F4 ext  Ctrl-F5 time  Ctrl-F6 size (again = reverse)
@@ -798,7 +798,7 @@ impl App {
         }
     }
 
-    /// Enter on the panel: dirs open, executables run.
+    /// Enter on the panel: dirs open, archives browse, executables run, other files go to xdg-open.
     fn open(&mut self, term: &mut DefaultTerminal) {
         let p = &self.panels[self.active];
         match p.current() {
@@ -818,6 +818,12 @@ impl App {
                 shell::suspend(term, || shell::run(&cmd, &dir));
                 self.reload_all();
             }
+            // no GUI session (e.g. over ssh): xdg-open would grab our terminal, so view instead
+            Some(e) if matches!(p.loc, Loc::Local(_)) && !e.is_dir && shell::has_display() => {
+                shell::open_detached(&p.loc.child(&e.os), &p.loc.shell_dir());
+            }
+            // shortcut: archive/remote files and no-display sessions fall back to F3; add temp-file opening if wanted
+            Some(e) if !e.is_dir => self.key_normal(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), term),
             _ => {}
         }
     }

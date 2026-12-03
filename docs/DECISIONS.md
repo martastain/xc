@@ -65,3 +65,7 @@ Append-only log. Format: number, date, decision, why.
     out of mc habit, e.g. to open an SFTP link. Sort order moved into the Left/Right menus (Ctrl-F3..F6
     stay). "SFTP link…" lists concrete `Host` names from ~/.ssh/config plus "Other host…" for typing
     an address. Menu items that equal a key are dispatched as that key, so there is one code path per action.
+27. **Enter on a plain local file = `xdg-open`**, detached in its own process group (the app outlives
+    xc, its output doesn't mess up the TUI). Order stays mc-like: dir → archive → executable → xdg-open.
+    Without DISPLAY/WAYLAND_DISPLAY (xc over ssh) xdg-open would take over the terminal, so Enter falls back to F3.
+    Archive and remote files also fall back to F3 for now (opening them would need a temp copy that outlives xc).
