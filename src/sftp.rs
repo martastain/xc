@@ -181,7 +181,13 @@ pub struct Session {
     next: u32,
     stash: HashMap<u32, (u8, Vec<u8>)>, // responses that arrived for other request ids
     posix_rename: bool,
+    dead: bool, // a reply timed out: the stream is out of step, refuse further use
+    timeout: Duration,
 }
+
+/// No reply for this long = the link is stuck (seen: rclone's TLS connection stalled after a network blip).
+/// Long enough for rclone to list a big bucket dir, which it does before answering the first READDIR.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -195,7 +201,7 @@ impl Session {
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let w = BufWriter::new(child.stdin.take().ok_or_else(bad)?);
         let r = BufReader::new(child.stdout.take().ok_or_else(bad)?);
-        let mut s = Session { child, w, r, next: 1, stash: HashMap::new(), posix_rename: false };
+        let mut s = Session { child, w, r, next: 1, stash: HashMap::new(), posix_rename: false, dead: false, timeout: REPLY_TIMEOUT };
         let mut b = Vec::new();
         put_u32(&mut b, 5);
         b.push(INIT);
@@ -216,6 +222,18 @@ impl Session {
     }
 
     fn read_packet(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        if self.dead {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out"));
+        }
+        if self.r.buffer().is_empty() {
+            use std::os::fd::AsRawFd;
+            let mut pfd = libc::pollfd { fd: self.r.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd for the duration of the call
+            if unsafe { libc::poll(&mut pfd, 1, self.timeout.as_millis() as i32) } == 0 {
+                self.dead = true;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no reply in 60 s (connection stuck?)"));
+            }
+        }
         let mut len = [0; 4];
         self.r.read_exact(&mut len).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof { io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed") } else { e }
@@ -231,6 +249,9 @@ impl Session {
     }
 
     fn send(&mut self, ty: u8, body: &[u8]) -> io::Result<u32> {
+        if self.dead {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out"));
+        }
         let id = self.next;
         self.next = self.next.wrapping_add(1);
         let mut h = Vec::with_capacity(9);
@@ -654,7 +675,8 @@ impl Host {
             // remote names can't contain '/' or ':', so anything that does is already an rclone path (tests use "/")
             let spec = if self.dest.contains(['/', ':']) { self.dest.clone() } else { format!("{}:", self.dest) };
             // no dir cache: our jobs run in other rclone processes, the UI session must see their changes
-            c.args(["serve", "sftp", "--stdio", "--dir-cache-time", "0s"]).arg(spec);
+            // --timeout: rclone drops a stalled HTTP connection and retries on a new one, well before our REPLY_TIMEOUT
+            c.args(["serve", "sftp", "--stdio", "--dir-cache-time", "0s", "--timeout", "20s", "--contimeout", "10s"]).arg(spec);
             return Session::spawn(c);
         }
         let mut c = self.ssh();
@@ -670,7 +692,7 @@ impl Host {
         }
         let r = f(g.as_mut().expect("just set"));
         if let Err(e) = &r
-            && matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidData)
+            && matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::InvalidData | io::ErrorKind::TimedOut)
         {
             *g = None; // reconnect next time
         }
@@ -734,6 +756,18 @@ mod tests {
         assert_eq!(parse_remote("/abs/path"), None);
         assert_eq!(parse_remote("-oProxyCommand=x:y"), None);
         assert_eq!(parse_remote("my file.txt"), None);
+    }
+
+    #[test]
+    fn stuck_server_times_out() {
+        let t = tmp("stuck");
+        let Some(mut s) = session(&t) else { return };
+        s.timeout = Duration::from_millis(200);
+        // SAFETY: signalling our own child
+        unsafe { libc::kill(s.child.id() as i32, libc::SIGSTOP) };
+        assert_eq!(s.stat(&t).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(s.stat(&t).unwrap_err().kind(), io::ErrorKind::TimedOut); // stays dead, no second wait
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

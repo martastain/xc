@@ -92,3 +92,10 @@ Append-only log. Format: number, date, decision, why.
     (title/address `remote:bucket:/x`). Reason: rclone's VFS resolves every path from its root, and a
     bucket-scoped token (typical on R2) can't list the account root, so `remote:` + path gave "file does not exist"
     while `rclone ls remote:bucket` worked. Cost: such a panel can't go above the bucket (`cd remote:` for that).
+33. **Every SFTP reply has a 60 s deadline.** Seen in the wild: rclone's TLS connection to R2 stalled (unacked
+    Send-Q) after a network blip; the UI session waited forever while holding its mutex, every later listing
+    thread and then the main thread (connect → realpath) queued behind it, and xc froze. Now read_packet polls
+    with a timeout; a timed-out session is marked dead (stream out of step), with_ui drops it (kills the child)
+    and reconnects next time. rclone also gets `--timeout 20s --contimeout 10s` so it retries stalled HTTP
+    itself first. Remaining shortcut: connect() still runs realpath on the UI thread, so a stuck link can
+    freeze the UI for up to 60 s (not forever).
