@@ -73,3 +73,7 @@ Append-only log. Format: number, date, decision, why.
     right-click = mark (TC), wheel = move cursor by 3. Dialogs/menus stay keyboard-only for now.
     Text selection in the terminal needs Shift+drag. Capture is turned off while suspended (subshell, pager).
     Kitty drag-and-drop (newer yazi) noted for later; not now.
+29. **Mouse follow-ups.** The event loop drains every queued event before redrawing: crossterm's capture
+    reports all motion, and one redraw per motion event made clicks feel laggy. Right-drag marks/unmarks
+    rows as it passes (mc; the state comes from the first row), scrolling at the panel edges. Header click
+    sorts by Name/Size/Modified, again = reverse (Ext stays on Ctrl-F4). A click anywhere on a panel activates it.

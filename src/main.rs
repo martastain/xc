@@ -30,7 +30,7 @@ const HELP: &str = "\
 F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
 F7 mkdir     F8 delete   F9 menu     F10 quit    Esc+digit = F-key
 Tab other panel   Enter open/run/xdg-open   Ctrl-PgUp parent dir
-Mouse: click, double-click = Enter, right-click = mark, Shift+drag = copy text
+Mouse: double-click = Enter, right-drag = mark, header = sort, Shift+drag = copy text
 Ins / Ctrl-T select   + select glob   - unselect glob   * invert
 Ctrl-S / Alt-S quick search (again = next)
 Ctrl-F3 name  Ctrl-F4 ext  Ctrl-F5 time  Ctrl-F6 size (again = reverse)
@@ -91,6 +91,7 @@ pub struct App {
     hist: usize,
     esc: Option<Instant>,
     last_click: Option<(Instant, usize, usize)>, // panel, row: for double-click
+    drag_tag: Option<bool>,                       // right-drag in progress: mark (true) or unmark rows passed
     quit: bool,
 }
 
@@ -124,6 +125,7 @@ fn main() -> std::io::Result<()> {
         hist: 0,
         esc: None,
         last_click: None,
+        drag_tag: None,
         quit: false,
     };
     let (tx, rx) = mpsc::channel();
@@ -146,11 +148,17 @@ fn main() -> std::io::Result<()> {
             watched = want;
         }
         term.draw(|f| ui::draw(f, &mut app))?;
-        if event::poll(Duration::from_millis(250))? {
+        // handle everything queued before redrawing: mouse motion arrives in floods
+        let mut wait = Duration::from_millis(250);
+        while event::poll(wait)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k, &mut term),
                 Event::Mouse(m) => app.mouse(m, &mut term),
                 _ => {}
+            }
+            wait = Duration::ZERO;
+            if app.quit {
+                break;
             }
         }
         // our own read_dir triggers Access events; ignore those or we'd reload forever
@@ -805,16 +813,43 @@ impl App {
         }
     }
 
-    /// Mouse, panels only: click = cursor (double-click = Enter), right-click = mark (TC), wheel = move.
-    /// Dialogs and menus stay keyboard-only. Shift+drag still selects text in most terminals.
+    /// Mouse, panels only: click = cursor (double-click = Enter), right-click/drag = mark (mc),
+    /// wheel = move, header click = sort (again = reverse). Shift+drag still selects text in most terminals.
     fn mouse(&mut self, m: MouseEvent, term: &mut DefaultTerminal) {
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
+        if let (MouseEventKind::Drag(MouseButton::Right), Some(on)) = (m.kind, self.drag_tag) {
+            let p = &mut self.panels[self.active];
+            let l = p.list_area;
+            // past the top/bottom edge: scroll one row at a time, like mc
+            let row = if m.row < l.y { p.offset.saturating_sub(1) } else { p.offset + (m.row - l.y).min(l.height) as usize };
+            p.cursor = row.min(p.entries.len().saturating_sub(1));
+            return p.set_tag(on);
+        }
+        if let MouseEventKind::Up(_) = m.kind {
+            self.drag_tag = None;
+        }
         let pos = ratatui::layout::Position::new(m.column, m.row);
-        let Some(i) = (0..2).find(|&i| self.panels[i].list_area.contains(pos)) else { return };
+        let Some(i) = (0..2).find(|&i| self.panels[i].area.contains(pos)) else { return };
         let p = &mut self.panels[i];
-        let row = (m.row - p.list_area.y) as usize + p.offset;
+        let l = p.list_area;
+        if !l.contains(pos) {
+            if let MouseEventKind::Down(_) = m.kind {
+                self.active = i;
+                if m.row + 1 == l.y {
+                    // header: Name | Size (7) | Modified (12), one space between columns
+                    let key = match l.right().saturating_sub(m.column) {
+                        0..=12 => SortKey::Mtime,
+                        13..=20 => SortKey::Size,
+                        _ => SortKey::Name,
+                    };
+                    p.set_sort(key);
+                }
+            }
+            return;
+        }
+        let row = (m.row - l.y) as usize + p.offset;
         match m.kind {
             MouseEventKind::ScrollDown => p.move_by(3),
             MouseEventKind::ScrollUp => p.move_by(-3),
@@ -823,8 +858,9 @@ impl App {
                 p.search = None;
                 p.cursor = row;
                 if b == MouseButton::Right {
-                    p.toggle_tag();
-                    p.cursor = row;
+                    let on = p.current().is_some_and(|e| !p.tagged.contains(&e.os));
+                    p.set_tag(on);
+                    self.drag_tag = Some(on);
                 } else if b == MouseButton::Left {
                     let dbl = self.last_click.is_some_and(|(t, pi, r)| pi == i && r == row && t.elapsed() < Duration::from_millis(400));
                     self.last_click = if dbl { None } else { Some((Instant::now(), i, row)) };

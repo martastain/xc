@@ -37,6 +37,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     for (i, area) in halves.into_iter().enumerate() {
         if app.quick_view && i != active {
             app.panels[i].list_area = Rect::default();
+            app.panels[i].area = Rect::default();
             draw_quick_view(f, area, app);
         } else {
             let pending = app.pending_enter.as_ref().is_some_and(|(p, _)| *p == i);
@@ -129,6 +130,7 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
     let h = list.height as usize;
     p.height = h.max(1);
     p.list_area = list;
+    p.area = area;
     if p.cursor < p.offset {
         p.offset = p.cursor;
     } else if p.cursor >= p.offset + h {

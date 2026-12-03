@@ -31,7 +31,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
   (.zip, .tar.gz, .tar.xz, .tar.zst). Default target: other panel.
 - Enter on archive = browse inside. F5 out of it = extract.
 - Enter on a plain local file = xdg-open (default app from mime associations); F3 fallback without a display.
-- Mouse: click = cursor, double-click = Enter, right-click = mark, wheel scrolls; Shift+drag selects text.
+- Mouse: click = cursor, double-click = Enter, right-click/drag = mark, header click = sort, wheel scrolls; Shift+drag selects text.
 - F9 pull-down menu (mc layout); Left/Right → SFTP link… picks a host from ~/.ssh/config.
 - Ctrl-Q quick view (replaces the other panel). Alt-J jobs list (Del cancels). Alt-K key bar.
 - SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.

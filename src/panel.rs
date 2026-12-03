@@ -129,6 +129,7 @@ pub struct Panel {
     pub offset: usize,
     pub height: usize, // visible rows, set by the UI on each draw
     pub list_area: ratatui::layout::Rect, // where the rows are, for mouse hits; empty when hidden
+    pub area: ratatui::layout::Rect,      // whole panel incl. border
     pub tagged: HashSet<OsString>,
     pub sort: SortKey,
     pub reverse: bool,
@@ -148,6 +149,7 @@ impl Panel {
             offset: 0,
             height: 10,
             list_area: Default::default(),
+            area: Default::default(),
             tagged: HashSet::new(),
             sort: SortKey::Name,
             reverse: false,
@@ -302,6 +304,12 @@ impl Panel {
             return self.current().filter(|e| !e.is_up()).map(|e| vec![self.loc.child(&e.os)]).unwrap_or_default();
         }
         self.entries.iter().filter(|e| self.tagged.contains(&e.os)).map(|e| self.loc.child(&e.os)).collect()
+    }
+
+    pub fn set_tag(&mut self, on: bool) {
+        if let Some(n) = self.current().filter(|e| !e.is_up()).map(|e| e.os.clone()) {
+            if on { self.tagged.insert(n); } else { self.tagged.remove(&n); }
+        }
     }
 
     pub fn toggle_tag(&mut self) {
