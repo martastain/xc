@@ -128,6 +128,7 @@ pub struct Panel {
     pub cursor: usize,
     pub offset: usize,
     pub height: usize, // visible rows, set by the UI on each draw
+    pub list_area: ratatui::layout::Rect, // where the rows are, for mouse hits; empty when hidden
     pub tagged: HashSet<OsString>,
     pub sort: SortKey,
     pub reverse: bool,
@@ -146,6 +147,7 @@ impl Panel {
             cursor: 0,
             offset: 0,
             height: 10,
+            list_area: Default::default(),
             tagged: HashSet::new(),
             sort: SortKey::Name,
             reverse: false,

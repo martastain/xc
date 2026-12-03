@@ -69,3 +69,7 @@ Append-only log. Format: number, date, decision, why.
     xc, its output doesn't mess up the TUI). Order stays mc-like: dir → archive → executable → xdg-open.
     Without DISPLAY/WAYLAND_DISPLAY (xc over ssh) xdg-open would take over the terminal, so Enter falls back to F3.
     Archive and remote files also fall back to F3 for now (opening them would need a temp copy that outlives xc).
+28. **Mouse is captured** (user's call): click = cursor + activate panel, double-click (400 ms) = Enter,
+    right-click = mark (TC), wheel = move cursor by 3. Dialogs/menus stay keyboard-only for now.
+    Text selection in the terminal needs Shift+drag. Capture is turned off while suspended (subshell, pager).
+    Kitty drag-and-drop (newer yazi) noted for later; not now.

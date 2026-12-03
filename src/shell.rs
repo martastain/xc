@@ -11,12 +11,19 @@ pub fn shell() -> String {
     env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
 }
 
+pub fn mouse(on: bool) {
+    use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+    let _ = if on { execute!(stdout(), EnableMouseCapture) } else { execute!(stdout(), DisableMouseCapture) };
+}
+
 /// Leave the TUI, run `f` on the normal screen, come back.
 pub fn suspend<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> T) -> T {
+    mouse(false);
     ratatui::restore();
     let r = f();
     let _ = enable_raw_mode();
     let _ = execute!(stdout(), EnterAlternateScreen);
+    mouse(true);
     let _ = term.clear();
     r
 }

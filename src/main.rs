@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use vfs::Endpoint;
 use std::sync::Arc;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::DefaultTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -29,7 +29,7 @@ use std::{env, fs};
 const HELP: &str = "\
 F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
 F7 mkdir     F8 delete   F9 menu     F10 quit    Esc+digit = F-key
-Tab other panel   Enter open/run/xdg-open   Ctrl-PgUp parent dir
+Tab other panel   Enter open/run/xdg-open   (mouse: dbl-click open, right-click mark)  Ctrl-PgUp parent dir
 Ins / Ctrl-T select   + select glob   - unselect glob   * invert
 Ctrl-S / Alt-S quick search (again = next)
 Ctrl-F3 name  Ctrl-F4 ext  Ctrl-F5 time  Ctrl-F6 size (again = reverse)
@@ -89,6 +89,7 @@ pub struct App {
     history: Vec<String>,
     hist: usize,
     esc: Option<Instant>,
+    last_click: Option<(Instant, usize, usize)>, // panel, row: for double-click
     quit: bool,
 }
 
@@ -121,6 +122,7 @@ fn main() -> std::io::Result<()> {
         history: Vec::new(),
         hist: 0,
         esc: None,
+        last_click: None,
         quit: false,
     };
     let (tx, rx) = mpsc::channel();
@@ -128,6 +130,7 @@ fn main() -> std::io::Result<()> {
     let mut watched: Vec<PathBuf> = Vec::new();
 
     let mut term = ratatui::init();
+    shell::mouse(true);
     while !app.quit {
         let want: Vec<PathBuf> = app.panels.iter().filter_map(|p| p.loc.watch_dir()).collect();
         if want != watched {
@@ -142,11 +145,13 @@ fn main() -> std::io::Result<()> {
             watched = want;
         }
         term.draw(|f| ui::draw(f, &mut app))?;
-        if event::poll(Duration::from_millis(250))?
-            && let Event::Key(k) = event::read()?
-                && k.kind == KeyEventKind::Press {
-                    app.key(k, &mut term);
-                }
+        if event::poll(Duration::from_millis(250))? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k, &mut term),
+                Event::Mouse(m) => app.mouse(m, &mut term),
+                _ => {}
+            }
+        }
         // our own read_dir triggers Access events; ignore those or we'd reload forever
         let dirty = rx.try_iter().any(|e| e.is_ok_and(|e| !matches!(e.kind, EventKind::Access(_))));
         if dirty {
@@ -154,6 +159,7 @@ fn main() -> std::io::Result<()> {
         }
         app.background();
     }
+    shell::mouse(false);
     ratatui::restore();
     Ok(())
 }
@@ -795,6 +801,39 @@ impl App {
         match n_conflicts {
             0 => go(self),
             n => self.mode = Mode::Confirm { msg: format!("{n} target(s) already exist. Overwrite?"), act: Act::Then(Box::new(go)) },
+        }
+    }
+
+    /// Mouse, panels only: click = cursor (double-click = Enter), right-click = mark (TC), wheel = move.
+    /// Dialogs and menus stay keyboard-only. Shift+drag still selects text in most terminals.
+    fn mouse(&mut self, m: MouseEvent, term: &mut DefaultTerminal) {
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let pos = ratatui::layout::Position::new(m.column, m.row);
+        let Some(i) = (0..2).find(|&i| self.panels[i].list_area.contains(pos)) else { return };
+        let p = &mut self.panels[i];
+        let row = (m.row - p.list_area.y) as usize + p.offset;
+        match m.kind {
+            MouseEventKind::ScrollDown => p.move_by(3),
+            MouseEventKind::ScrollUp => p.move_by(-3),
+            MouseEventKind::Down(b) if row < p.entries.len() => {
+                self.active = i;
+                p.search = None;
+                p.cursor = row;
+                if b == MouseButton::Right {
+                    p.toggle_tag();
+                    p.cursor = row;
+                } else if b == MouseButton::Left {
+                    let dbl = self.last_click.is_some_and(|(t, pi, r)| pi == i && r == row && t.elapsed() < Duration::from_millis(400));
+                    self.last_click = if dbl { None } else { Some((Instant::now(), i, row)) };
+                    if dbl {
+                        self.open(term);
+                    }
+                }
+            }
+            MouseEventKind::Down(_) => self.active = i,
+            _ => {}
         }
     }
 
