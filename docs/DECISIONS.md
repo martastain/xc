@@ -77,3 +77,7 @@ Append-only log. Format: number, date, decision, why.
     reports all motion, and one redraw per motion event made clicks feel laggy. Right-drag marks/unmarks
     rows as it passes (mc; the state comes from the first row), scrolling at the panel edges. Header click
     sorts by Name/Size/Modified, again = reverse (Ext stays on Ctrl-F4). A click anywhere on a panel activates it.
+30. **Reclaim the terminal after every child.** `$SHELL -i -c` (needed for aliases) makes zsh take the
+    tty's foreground process group; after e.g. "command not found" it doesn't give it back, and xc got
+    stopped ("suspended (tty output)", user had to `fg`). After each command/suspend xc calls
+    `tcsetpgrp(stdin, getpgrp())` with SIGTTOU ignored. Adds the `libc` crate (already in the tree).

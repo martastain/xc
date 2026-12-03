@@ -11,6 +11,18 @@ pub fn shell() -> String {
     env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
 }
 
+/// An interactive shell (`-i`, Ctrl-O) makes its own process group the terminal's foreground and
+/// doesn't always hand it back (e.g. zsh after "command not found"). Then our next tty read would
+/// stop xc with SIGTTIN/SIGTTOU ("suspended (tty output)"). Take the terminal back.
+pub fn reclaim_tty() {
+    // SAFETY: plain libc calls on stdin; SIGTTOU is ignored only around tcsetpgrp, which a background group needs
+    unsafe {
+        let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
+        libc::signal(libc::SIGTTOU, old);
+    }
+}
+
 pub fn mouse(on: bool) {
     use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
     let _ = if on { execute!(stdout(), EnableMouseCapture) } else { execute!(stdout(), DisableMouseCapture) };
@@ -21,6 +33,7 @@ pub fn suspend<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> T) -> T {
     mouse(false);
     ratatui::restore();
     let r = f();
+    reclaim_tty();
     let _ = enable_raw_mode();
     let _ = execute!(stdout(), EnterAlternateScreen);
     mouse(true);
@@ -46,6 +59,7 @@ pub fn run_and_wait(mut c: Command) {
     if let Err(e) = c.status() {
         println!("xc: {e}");
     }
+    reclaim_tty();
     print!("\n\x1b[2mPress any key to continue...\x1b[0m");
     let _ = stdout().flush();
     let _ = enable_raw_mode();
