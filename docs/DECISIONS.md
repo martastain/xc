@@ -98,4 +98,8 @@ Append-only log. Format: number, date, decision, why.
     with a timeout; a timed-out session is marked dead (stream out of step), with_ui drops it (kills the child)
     and reconnects next time. rclone also gets `--timeout 20s --contimeout 10s` so it retries stalled HTTP
     itself first. Remaining shortcut: connect() still runs realpath on the UI thread, so a stuck link can
-    freeze the UI for up to 60 s (not forever).
+    freeze the UI for up to 60 s (not forever). [fixed by 34]
+34. **Visible loading + async connect.** A remote panel that is loading shows a spinner in its title, dims
+    the stale listing, and says `⠋ loading host:/path` in the status line (loop ticks at 100 ms while
+    loading). connect() no longer runs realpath on the UI thread: the typed path goes to the loader thread,
+    which resolves it first. Still sync: starting the ssh ControlMaster (needs the terminal for prompts).

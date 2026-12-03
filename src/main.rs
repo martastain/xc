@@ -150,7 +150,8 @@ fn main() -> std::io::Result<()> {
         }
         term.draw(|f| ui::draw(f, &mut app))?;
         // handle everything queued before redrawing: mouse motion arrives in floods
-        let mut wait = Duration::from_millis(250);
+        // faster ticks while a panel loads, so the spinner turns
+        let mut wait = Duration::from_millis(if app.panels.iter().any(|p| p.loading.is_some()) { 100 } else { 250 });
         while event::poll(wait)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k, &mut term),
@@ -207,9 +208,17 @@ impl App {
         }
         let p = &mut self.panels[i];
         p.generation += 1;
-        p.loading = true;
+        p.loading = Some(loc.title());
         let (generation, hidden, tx) = (p.generation, p.show_hidden, self.load_tx.clone());
         std::thread::spawn(move || {
+            // connect() hands over the typed path ("." = home, may be relative); resolve it here, off the UI thread
+            let loc = match loc {
+                Loc::Sftp(h, p) if p.is_relative() => match h.with_ui(|s| s.realpath(&p)) {
+                    Ok(real) => Loc::Sftp(h, real),
+                    Err(e) => return drop(tx.send((i, generation, Loc::Sftp(h, p), Err(e), select))),
+                },
+                l => l,
+            };
             let r = panel::list(&loc, hidden);
             let _ = tx.send((i, generation, loc, r, select));
         });
@@ -255,10 +264,7 @@ impl App {
             }
         }
         let path = if path.is_empty() { ".".to_string() } else { path };
-        match h.with_ui(|s| s.realpath(Path::new(&path))) {
-            Ok(real) => self.go(self.active, Loc::Sftp(h, real), None),
-            Err(e) => self.mode = Mode::Message(format!("{}:{path}: {e}", h.label())),
-        }
+        self.go(self.active, Loc::Sftp(h, PathBuf::from(path)), None);
     }
 
     /// Typed target → (endpoint, path). `host:path` must be a host we're connected to;
@@ -323,7 +329,7 @@ impl App {
             if p.generation != generation {
                 continue; // superseded by a later navigation
             }
-            p.loading = false;
+            p.loading = None;
             match r {
                 Ok(entries) if p.loc == loc => {
                     p.reload_with(entries);

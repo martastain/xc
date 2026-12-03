@@ -136,7 +136,7 @@ pub struct Panel {
     pub show_hidden: bool,
     pub search: Option<String>,
     pub generation: u64,      // bumped per async load; only the latest result is applied
-    pub loading: bool,
+    pub loading: Option<String>, // title of the location being loaded (remote)
 }
 
 impl Panel {
@@ -156,7 +156,7 @@ impl Panel {
             show_hidden: true,
             search: None,
             generation: 0,
-            loading: false,
+            loading: None,
         };
         if p.cd(Loc::Local(dir)).is_err() {
             let _ = p.cd(Loc::Local("/".into()));

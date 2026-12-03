@@ -116,6 +116,7 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
         (crate::panel::Loc::Sftp(..), Some((host, path))) => format!("{host}:{}", clip_left(path, max.saturating_sub(host.len() + 1))),
         _ => clip_left(&p.loc.title(), max),
     };
+    let title = if p.loading.is_some() { format!("{} {title}", spinner()) } else { title };
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -162,6 +163,9 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
         if e.is_dir || tagged {
             st = st.add_modifier(Modifier::BOLD);
         }
+        if p.loading.is_some() {
+            st = st.add_modifier(Modifier::DIM); // stale listing until the new one arrives
+        }
         if i == p.cursor && active {
             st = st.bg(SURFACE1);
         }
@@ -179,8 +183,8 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
 
     let line = if pending {
         Line::styled("reading archive…", Style::new().fg(PEACH))
-    } else if p.loading {
-        Line::styled("loading…", Style::new().fg(PEACH))
+    } else if let Some(t) = &p.loading {
+        Line::styled(format!("{} loading {}", spinner(), clip_left(t, status.width.saturating_sub(12) as usize)), Style::new().fg(PEACH))
     } else if let Some(s) = &p.search {
         Line::styled(format!("search: {s}"), Style::new().fg(YELLOW))
     } else if !p.tagged.is_empty() {
@@ -361,4 +365,10 @@ mod tests {
         assert_eq!(super::human(12_345), "12K");
         assert_eq!(super::human(5 * 1024 * 1024), "5.0M");
     }
+}
+
+fn spinner() -> char {
+    const F: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    F[(ms / 100 % 10) as usize]
 }
