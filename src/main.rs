@@ -224,15 +224,22 @@ impl App {
     /// Connect (once per host) and open `path` ("" = remote home) in the active panel.
     /// Auth prompts, if any, happen on the real terminal.
     fn connect(&mut self, term: &mut DefaultTerminal, dest: String, port: Option<u16>, path: String) {
+        // shortcut: a configured rclone remote wins over an ssh host of the same name; add a prefix if that bites
+        let rclone = port.is_none() && !self.hosts.get(&dest).is_some_and(|h| !h.rclone) && sftp::rclone_remotes().contains(&dest);
+        // rclone resolves every path from the remote's root, and a bucket-scoped token (common on R2) can't
+        // list the root, so `remote:bucket/x` is served as `rclone serve … remote:bucket`, path /x
+        let (dest, path) = match path.trim_matches('/').split_once('/').unwrap_or((path.trim_matches('/'), "")) {
+            (b, rest) if rclone && !b.is_empty() => (format!("{dest}:{b}"), format!("/{rest}")),
+            _ => (dest, path),
+        };
         let key = match port {
             Some(p) => format!("{dest}:{p}"),
             None => dest.clone(),
         };
-        // shortcut: a configured rclone remote wins over an ssh host of the same name; add a prefix if that bites
         let h = match self.hosts.get(&key) {
             Some(h) => h.clone(),
             None => {
-                let h = Arc::new(if port.is_none() && sftp::rclone_remotes().contains(&dest) { Host::rclone(dest) } else { Host::new(dest, port) });
+                let h = Arc::new(if rclone { Host::rclone(dest) } else { Host::new(dest, port) });
                 self.hosts.insert(key, h.clone());
                 h
             }
@@ -264,6 +271,11 @@ impl App {
             let key = match port {
                 Some(p) => format!("{dest}:{p}"),
                 None => dest,
+            };
+            // a bucket-rooted rclone panel's address is `remote:bucket:/path`
+            let (key, path) = match path.split_once(':') {
+                Some((b, rest)) if self.hosts.contains_key(&format!("{key}:{b}")) => (format!("{key}:{b}"), rest.to_string()),
+                _ => (key, path),
             };
             let h = self.hosts.get(&key).ok_or_else(|| format!("not connected to {key} (open it with cd {key}: first)"))?;
             return Ok((Endpoint::Sftp(h.clone()), normalize(&PathBuf::from(path))));

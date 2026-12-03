@@ -88,3 +88,7 @@ Append-only log. Format: number, date, decision, why.
     `--dir-cache-time 0s`, because jobs run in other rclone processes and the panel must see their changes.
     No command line / Ctrl-O there (no shell), no symlinks (rclone reports "operation unsupported").
     Chosen over a native S3 client: ~60 lines instead of ~1000, more backends, rclone's S3-compat fixes.
+32. **rclone panels are rooted at the bucket.** `cd remote:bucket/x` serves `remote:bucket` and opens `/x`
+    (title/address `remote:bucket:/x`). Reason: rclone's VFS resolves every path from its root, and a
+    bucket-scoped token (typical on R2) can't list the account root, so `remote:` + path gave "file does not exist"
+    while `rclone ls remote:bucket` worked. Cost: such a panel can't go above the bucket (`cd remote:` for that).
