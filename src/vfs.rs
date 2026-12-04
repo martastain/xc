@@ -42,6 +42,18 @@ impl Endpoint {
             Endpoint::Sftp(h) => h.with_ui(|s| s.mkdir(p, 0o755)),
         }
     }
+    pub fn chmod(&self, p: &Path, mode: u32) -> io::Result<()> {
+        match self {
+            Endpoint::Local => fs::set_permissions(p, fs::Permissions::from_mode(mode)),
+            Endpoint::Sftp(h) => h.with_ui(|s| s.chmod(p, mode)),
+        }
+    }
+    pub fn symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        match self {
+            Endpoint::Local => std::os::unix::fs::symlink(target, link),
+            Endpoint::Sftp(h) => h.with_ui(|s| s.symlink(target, link)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

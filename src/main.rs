@@ -1,4 +1,5 @@
 mod archive;
+mod form;
 mod input;
 mod jobs;
 mod menu;
@@ -12,6 +13,7 @@ mod vfs;
 
 use notify::{EventKind, RecursiveMode, Watcher};
 use archive::Index;
+use form::{Form, LinkKind};
 use input::TextInput;
 use jobs::Jobs;
 use panel::{Loc, Panel, SortKey};
@@ -41,6 +43,7 @@ Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
 Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
+Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink
 cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)
 cd remote:path for rclone remotes (S3, R2, Drive, …)";
 
@@ -60,6 +63,7 @@ pub enum Mode {
     Input { title: String, text: TextInput, act: Act },
     Confirm { msg: String, act: Act, yes: bool }, // yes: focus on [ Yes ]
     Message(String),
+    Form(form::Form),
     Sort { sel: usize },
     Jobs { sel: usize },
     Menu { top: usize, sel: usize },
@@ -74,6 +78,7 @@ pub enum Hit {
     Top(usize),    // F9 bar title
     Field(usize),  // text field; value = chars scrolled off the left
     Inside,        // the dialog itself: swallow the click (outside = Esc)
+    Item(usize, usize), // form item; for a text field also the chars scrolled off the left
 }
 
 /// Result of a background (remote) listing: panel, generation, location, entries, cursor target.
@@ -102,6 +107,7 @@ pub struct App {
     history: Vec<String>,
     hist: usize,
     esc: Option<Instant>,
+    ctrl_x: bool, // mc's Ctrl-X prefix is pending
     last_click: Option<(Instant, usize, usize)>, // panel, row: for double-click
     hits: Vec<(ratatui::layout::Rect, Hit)>, // click targets of the open dialog/menu, set by the UI
     drag_tag: Option<bool>,                       // right-drag in progress: mark (true) or unmark rows passed
@@ -136,6 +142,7 @@ fn main() -> std::io::Result<()> {
         history: Vec::new(),
         hist: 0,
         esc: None,
+        ctrl_x: false,
         last_click: None,
         drag_tag: None,
         hits: Vec::new(),
@@ -401,6 +408,11 @@ impl App {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.key_normal(k, term),
             Mode::Message(_) => {}
+            Mode::Form(mut fm) => match fm.key(&k) {
+                form::Outcome::Stay => self.mode = Mode::Form(fm),
+                form::Outcome::Cancel => {}
+                form::Outcome::Submit => self.submit_form(fm),
+            },
             Mode::Confirm { msg, act, yes } => match k.code {
                 KeyCode::Char('y' | 'Y') => self.exec(act, String::new(), term),
                 KeyCode::Enter if yes => self.exec(act, String::new(), term),
@@ -512,6 +524,16 @@ impl App {
                 return;
             }
             return self.key_normal(KeyEvent::new(k.code, k.modifiers | KeyModifiers::ALT), term);
+        }
+        if std::mem::take(&mut self.ctrl_x) {
+            if let KeyCode::Char(c) = k.code {
+                self.ctrl_x_cmd(c.to_ascii_lowercase());
+            }
+            return;
+        }
+        if k.code == KeyCode::Char('x') && ctrl {
+            self.ctrl_x = true;
+            return;
         }
         if k.code == KeyCode::Esc {
             // an Esc that cancels quick search is just a cancel, not an Alt prefix
@@ -763,6 +785,7 @@ impl App {
         }
         match menu::items(top)[sel].cmd {
             menu::Cmd::Key(code, mods) => self.key_normal(KeyEvent::new(code, mods), term),
+            menu::Cmd::CtrlX(c) => self.ctrl_x_cmd(c),
             menu::Cmd::Sort => {
                 let cur = self.panel().sort;
                 self.mode = Mode::Sort { sel: ui::SORTS.iter().position(|(k, _)| *k == cur).unwrap_or(0) };
@@ -921,6 +944,16 @@ impl App {
                     text.cur = text.text.char_indices().nth(col).map_or(text.text.len(), |(i, _)| i);
                 }
             }
+            Some((r, Hit::Item(i, skip))) => {
+                if let Mode::Form(mut fm) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                    let col = m.column.saturating_sub(r.x) as usize + skip;
+                    match fm.click(i, col) {
+                        form::Outcome::Stay => self.mode = Mode::Form(fm),
+                        form::Outcome::Cancel => {}
+                        form::Outcome::Submit => self.submit_form(fm),
+                    }
+                }
+            }
             Some((_, Hit::Row(i))) => {
                 match &mut self.mode {
                     Mode::Jobs { sel } => return *sel = i,
@@ -930,6 +963,112 @@ impl App {
                 press(self, KeyCode::Enter, term)
             }
         }
+    }
+
+    /// mc's Ctrl-X prefix: c chmod, o chown, l hard link, s symlink, v relative symlink.
+    fn ctrl_x_cmd(&mut self, c: char) {
+        match c {
+            'c' => self.open_chmod(),
+            'o' => self.open_chown(),
+            'l' => self.open_link(LinkKind::Hard),
+            's' => self.open_link(LinkKind::Sym),
+            'v' => self.open_link(LinkKind::RelSym),
+            _ => {}
+        }
+    }
+
+    /// Targets (tagged, else current) and the entry the dialog starts from; None after showing why.
+    fn attr_targets(&mut self) -> Option<(Endpoint, Vec<PathBuf>, u32)> {
+        let p = &self.panels[self.active];
+        let Some(ep) = p.loc.endpoint() else {
+            self.read_only();
+            return None;
+        };
+        let first = p.entries.iter().find(|e| p.tagged.contains(&e.os)).or(p.current()).filter(|e| !e.is_up())?;
+        Some((ep, p.targets(), first.mode))
+    }
+
+    fn open_chmod(&mut self) {
+        if let Some((ep, targets, mode)) = self.attr_targets() {
+            self.mode = Mode::Form(Form::chmod(ep, targets, mode));
+        }
+    }
+
+    fn open_chown(&mut self) {
+        let Some((ep, targets, _)) = self.attr_targets() else { return };
+        if !matches!(ep, Endpoint::Local) {
+            // shortcut: SFTP v3 only has numeric ids and we can't map remote names; use the command line there
+            return self.mode = Mode::Message("chown works on local files only (use the command line on remote hosts)".into());
+        }
+        match ops::owner_names(&targets[0]) {
+            Ok((u, g)) => self.mode = Mode::Form(Form::chown(targets, u, g)),
+            Err(e) => self.mode = Mode::Message(format!("{}: {e}", targets[0].display())),
+        }
+    }
+
+    /// Links act on the current file. Default link name: same name in the other panel when it's on the
+    /// same endpoint (mc), otherwise next to the file.
+    fn open_link(&mut self, kind: LinkKind) {
+        let p = &self.panels[self.active];
+        let Some(ep) = p.loc.endpoint() else { return self.read_only() };
+        if kind == LinkKind::Hard && !matches!(ep, Endpoint::Local) {
+            return self.mode = Mode::Message("hard links work on local files only".into());
+        }
+        let Some(e) = p.current().filter(|e| !e.is_up()) else { return };
+        let target = p.loc.child(&e.os);
+        let other = &self.panels[self.active ^ 1].loc;
+        let same = other.endpoint().is_some_and(|o| o.same(&ep));
+        let dir = p.loc.path().to_path_buf();
+        let name = if same { other.child(&e.os) } else { target.clone() };
+        self.mode = Mode::Form(Form::link(ep, kind, dir, target.display().to_string(), name.display().to_string()));
+    }
+
+    fn submit_form(&mut self, fm: Form) {
+        let mut errs = Vec::new();
+        match &fm.kind {
+            form::Kind::Chmod { ep, targets } => {
+                let Some(mode) = fm.mode() else {
+                    return self.mode = Mode::Message(format!("not an octal mode: {}", fm.field(0)));
+                };
+                for t in targets {
+                    if let Err(e) = ep.chmod(t, mode) {
+                        errs.push(format!("{}: {e}", t.display()));
+                    }
+                }
+            }
+            form::Kind::Chown { targets } => {
+                let ids = ops::user_id(fm.field(0)).and_then(|u| Ok((u, ops::group_id(fm.field(1))?)));
+                match ids {
+                    Err(e) => errs.push(e),
+                    Ok((u, g)) => {
+                        for t in targets {
+                            if let Err(e) = std::os::unix::fs::lchown(t, u, g) {
+                                errs.push(format!("{}: {e}", t.display()));
+                            }
+                        }
+                    }
+                }
+            }
+            form::Kind::Link { ep, kind, dir } => {
+                let (target, name) = (PathBuf::from(fm.field(0).trim()), fm.field(1).trim());
+                let link = normalize(&dir.join(name)); // absolute names stay as they are
+                let r = match kind {
+                    LinkKind::Hard => fs::hard_link(normalize(&dir.join(&target)), &link),
+                    LinkKind::Sym => ep.symlink(&target, &link),
+                    LinkKind::RelSym => {
+                        let abs = normalize(&dir.join(&target));
+                        ep.symlink(&form::relative(&abs, link.parent().unwrap_or(Path::new("/"))), &link)
+                    }
+                };
+                if let Err(e) = r {
+                    errs.push(format!("{}: {e}", link.display()));
+                }
+            }
+        }
+        if !errs.is_empty() {
+            self.mode = Mode::Message(errs.join("\n"));
+        }
+        self.reload_all();
     }
 
     /// Enter on the panel: dirs open, archives browse, executables run, other files go to xdg-open.

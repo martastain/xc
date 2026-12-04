@@ -191,6 +191,41 @@ pub fn remove(v: &mut Vfs, path: &Path, p: &Progress) -> io::Result<()> {
     }
 }
 
+/// Owner and group names of a local file, falling back to the numeric ids.
+pub fn owner_names(path: &Path) -> io::Result<(String, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path)?;
+    // SAFETY: getpwuid/getgrgid return null or a pointer to static storage; we copy the name out at once (UI thread only)
+    let user = unsafe { cname(libc::getpwuid(m.uid()).as_ref().map(|p| p.pw_name)) }.unwrap_or_else(|| m.uid().to_string());
+    let group = unsafe { cname(libc::getgrgid(m.gid()).as_ref().map(|g| g.gr_name)) }.unwrap_or_else(|| m.gid().to_string());
+    Ok((user, group))
+}
+
+unsafe fn cname(p: Option<*mut libc::c_char>) -> Option<String> {
+    p.filter(|p| !p.is_null()).map(|p| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+/// "name" or "1000" → id; "" → None (leave unchanged).
+pub fn user_id(s: &str) -> Result<Option<u32>, String> {
+    lookup(s, |c| unsafe { libc::getpwnam(c).as_ref().map(|p| p.pw_uid) }, "user")
+}
+pub fn group_id(s: &str) -> Result<Option<u32>, String> {
+    lookup(s, |c| unsafe { libc::getgrnam(c).as_ref().map(|g| g.gr_gid) }, "group")
+}
+
+fn lookup(s: &str, by_name: impl FnOnce(*const libc::c_char) -> Option<u32>, what: &str) -> Result<Option<u32>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(id) = s.parse() {
+        return Ok(Some(id));
+    }
+    let c = std::ffi::CString::new(s).map_err(|_| format!("bad {what} name"))?;
+    // SAFETY: valid C string; the result is copied out before any other lookup (UI thread only)
+    by_name(c.as_ptr()).map(Some).ok_or_else(|| format!("no such {what}: {s}"))
+}
+
 #[cfg(test)]
 pub fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xc-test-{}-{name}", std::process::id()));
@@ -296,6 +331,18 @@ mod tests {
         let remote = Endpoint::Sftp(std::sync::Arc::new(crate::sftp::Host::rclone("/".into())));
         tree_ops(&Endpoint::Local, &remote, "rc-up", false);
         tree_ops(&remote, &Endpoint::Local, "rc-down", false);
+    }
+
+    #[test]
+    fn owner_lookup() {
+        let t = tmp("owner");
+        let (u, g) = owner_names(&t).unwrap();
+        assert_eq!(user_id(&u).unwrap(), Some(unsafe { libc::getuid() }));
+        assert_eq!(group_id(&g).unwrap(), Some(unsafe { libc::getgid() }));
+        assert_eq!(user_id("").unwrap(), None);
+        assert_eq!(user_id("42").unwrap(), Some(42));
+        assert!(user_id("no-such-user-xc").is_err());
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

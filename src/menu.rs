@@ -8,6 +8,7 @@ pub enum Cmd {
     Sftp,
     Select(bool),
     Invert,
+    CtrlX(char), // mc Ctrl-X prefix commands
 }
 
 pub struct Item {
@@ -44,6 +45,11 @@ const FILE: &[Item] = &[
     Item { label: "Select group", key: "+", cmd: Cmd::Select(true) },
     Item { label: "Unselect group", key: "-", cmd: Cmd::Select(false) },
     Item { label: "Invert selection", key: "*", cmd: Cmd::Invert },
+    Item { label: "Chmod", key: "C-x c", cmd: Cmd::CtrlX('c') },
+    Item { label: "Chown", key: "C-x o", cmd: Cmd::CtrlX('o') },
+    Item { label: "Hard link", key: "C-x l", cmd: Cmd::CtrlX('l') },
+    Item { label: "Symlink", key: "C-x s", cmd: Cmd::CtrlX('s') },
+    Item { label: "Relative symlink", key: "C-x v", cmd: Cmd::CtrlX('v') },
     key("Pack", "M-F5", KeyCode::F(5), A),
     key("Quit", "F10", KeyCode::F(10), N),
 ];

@@ -429,6 +429,13 @@ impl Session {
         self.call_status(SETSTAT, &b)
     }
 
+    pub fn chmod(&mut self, p: &Path, mode: u32) -> io::Result<()> {
+        let mut b = Vec::new();
+        put_path(&mut b, p);
+        put_attrs(&mut b, &Attrs { perm: Some(mode), ..Default::default() });
+        self.call_status(SETSTAT, &b)
+    }
+
     fn open(&mut self, p: &Path, flags: u32, mode: u32) -> io::Result<Vec<u8>> {
         let mut b = Vec::new();
         put_path(&mut b, p);
@@ -767,6 +774,21 @@ mod tests {
         unsafe { libc::kill(s.child.id() as i32, libc::SIGSTOP) };
         assert_eq!(s.stat(&t).unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(s.stat(&t).unwrap_err().kind(), io::ErrorKind::TimedOut); // stays dead, no second wait
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn chmod_only_touches_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("chmod");
+        let Some(mut s) = session(&t) else { return };
+        let f = t.join("f");
+        fs::write(&f, "x").unwrap();
+        let before = fs::metadata(&f).unwrap().modified().unwrap();
+        s.chmod(&f, 0o640).unwrap();
+        let m = fs::metadata(&f).unwrap();
+        assert_eq!(m.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(m.modified().unwrap(), before);
         fs::remove_dir_all(&t).unwrap();
     }
 

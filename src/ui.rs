@@ -211,6 +211,7 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
     let (title, body, color): (&str, Vec<Line>, Color) = match &app.mode {
         Mode::Normal => return,
         Mode::Menu { top, sel } => return app.hits = draw_menu(f, *top, *sel),
+        Mode::Form(fm) => return app.hits = draw_form(f, fm),
         Mode::Hosts { sel, hosts } => {
             // scroll the list so the selection stays visible
             let h = (f.area().height as usize).saturating_sub(10).max(3);
@@ -301,28 +302,115 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
     }
 
     if let Some(t) = input {
-        // scroll horizontally so the cursor stays inside the field
-        let fw = field_a.width.max(1) as usize;
-        let skip = (t.col() + 1).saturating_sub(fw);
-        let shown: String = t.text.chars().skip(skip).take(fw).collect();
-        f.render_widget(Paragraph::new(shown).style(Style::new().fg(TEXT).bg(SURFACE0)), field_a);
-        f.set_cursor_position((field_a.x + (t.col() - skip) as u16, field_a.y));
+        let skip = draw_field(f, field_a, t, true);
         hits.push((field_a, Hit::Field(skip)));
     }
 
     // [ OK ] [ Cancel ], centered; focused one highlighted. Rects are kept for mouse clicks.
-    let labels: Vec<String> = buttons.iter().map(|(l, _, _)| format!("[ {l} ]")).collect();
-    let total = labels.iter().map(|l| l.len() as u16 + 2).sum::<u16>().saturating_sub(2);
-    let mut x = btn_a.x + btn_a.width.saturating_sub(total) / 2;
-    for ((_, key, focused), label) in buttons.iter().zip(labels) {
-        let r = Rect { x, y: btn_a.y, width: label.len() as u16, height: 1 }.intersection(btn_a);
-        let st = if *focused { Style::new().fg(CRUST).bg(color).add_modifier(Modifier::BOLD) } else { Style::new().fg(SUBTEXT) };
-        f.render_widget(Paragraph::new(label).style(st), r);
-        hits.push((r, Hit::Key(*key)));
-        x += r.width + 2;
-    }
+    let rects = draw_buttons(f, btn_a, buttons.iter().map(|(l, _, foc)| (*l, *foc)), color);
+    hits.extend(rects.into_iter().zip(&buttons).map(|(r, (_, key, _))| (r, Hit::Key(*key))));
     hits.push((area, Hit::Inside));
     app.hits = hits;
+}
+
+/// One-line text field that scrolls so the cursor stays visible; returns the chars scrolled off the left.
+fn draw_field(f: &mut Frame, a: Rect, t: &crate::input::TextInput, focused: bool) -> usize {
+    let fw = a.width.max(1) as usize;
+    let skip = (t.col() + 1).saturating_sub(fw);
+    let shown: String = t.text.chars().skip(skip).take(fw).collect();
+    f.render_widget(Paragraph::new(shown).style(Style::new().fg(TEXT).bg(if focused { SURFACE1 } else { SURFACE0 })), a);
+    if focused {
+        f.set_cursor_position((a.x + (t.col() - skip) as u16, a.y));
+    }
+    skip
+}
+
+/// mc-style `[ OK ]  [ Cancel ]`, centered in `a`; returns each button's rect (for clicks).
+fn draw_buttons<'a>(f: &mut Frame, a: Rect, buttons: impl Iterator<Item = (&'a str, bool)> + Clone, color: Color) -> Vec<Rect> {
+    let total = buttons.clone().map(|(l, _)| l.chars().count() as u16 + 6).sum::<u16>().saturating_sub(2);
+    let mut x = a.x + a.width.saturating_sub(total) / 2;
+    let mut out = Vec::new();
+    for (label, focused) in buttons {
+        let label = format!("[ {label} ]");
+        let r = Rect { x, y: a.y, width: label.chars().count() as u16, height: 1 }.intersection(a);
+        let st = if focused { Style::new().fg(CRUST).bg(color).add_modifier(Modifier::BOLD) } else { Style::new().fg(SUBTEXT) };
+        f.render_widget(Paragraph::new(label).style(st), r);
+        out.push(r);
+        x += r.width + 2;
+    }
+    out
+}
+
+/// Multi-field form: notes, labelled text fields, rows of checkboxes, then the buttons on one line.
+fn draw_form(f: &mut Frame, fm: &crate::form::Form) -> Vec<(Rect, Hit)> {
+    use crate::form::Item;
+    // line plan: (item indices on that line, is a field line)
+    let mut lines: Vec<(Vec<usize>, bool)> = Vec::new();
+    let mut btns = Vec::new();
+    for (i, it) in fm.items.iter().enumerate() {
+        match it {
+            Item::Note(_) => lines.push((vec![i], false)),
+            Item::Text { .. } => {
+                lines.push((vec![i], false)); // label
+                lines.push((vec![i], true));
+            }
+            Item::Check { row, .. } => match lines.last_mut() {
+                Some((v, false)) if matches!(fm.items[v[0]], Item::Check { row: r, .. } if r == *row) => v.push(i),
+                _ => lines.push((vec![i], false)),
+            },
+            Item::Button { .. } => btns.push(i),
+        }
+    }
+    let w = f.area().width.saturating_sub(4).min(70);
+    let h = (lines.len() as u16 + 4).min(f.area().height);
+    let area = Rect { x: (f.area().width - w) / 2, y: (f.area().height - h) / 3, width: w, height: h };
+    f.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(LAVENDER))
+        .title(Span::styled(fm.title.clone(), Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD)))
+        .style(Style::new().bg(MANTLE).fg(TEXT));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let mut hits = Vec::new();
+    for (n, (idx, field_line)) in lines.iter().enumerate() {
+        let y = inner.y + n as u16;
+        if y >= inner.bottom().saturating_sub(2) {
+            break;
+        }
+        let row = Rect { y, height: 1, ..inner };
+        let mut x = row.x;
+        for &i in idx {
+            let focused = fm.focus == i;
+            match &fm.items[i] {
+                Item::Note(t) => f.render_widget(Paragraph::new(clip_left(t, row.width as usize)).style(Style::new().fg(SUBTEXT)), row),
+                Item::Text { input, .. } if *field_line => {
+                    let skip = draw_field(f, row, input, focused);
+                    hits.push((row, Hit::Item(i, skip)));
+                }
+                Item::Text { label, .. } => f.render_widget(Paragraph::new(label.as_str()).style(Style::new().fg(if focused { LAVENDER } else { TEXT })), row),
+                Item::Check { label, on, .. } => {
+                    let s = format!("[{}] {label}", if *on { 'x' } else { ' ' });
+                    let r = Rect { x, width: s.chars().count() as u16, ..row }.intersection(row);
+                    let st = if focused { Style::new().fg(CRUST).bg(LAVENDER) } else { Style::new().fg(TEXT) };
+                    f.render_widget(Paragraph::new(s).style(st), r);
+                    hits.push((r, Hit::Item(i, 0)));
+                    x += 18; // fixed columns so the rows line up
+                }
+                Item::Button { .. } => {}
+            }
+        }
+    }
+    let btn_row = Rect { y: inner.bottom().saturating_sub(1), height: 1, ..inner };
+    let labels = btns.iter().map(|&i| match &fm.items[i] {
+        Item::Button { label, .. } => (*label, fm.focus == i),
+        _ => ("", false),
+    });
+    for (r, &i) in draw_buttons(f, btn_row, labels, LAVENDER).into_iter().zip(&btns) {
+        hits.push((r, Hit::Item(i, 0)));
+    }
+    hits.push((area, Hit::Inside));
+    hits
 }
 
 /// Returns the click targets: titles on the bar, items in the dropdown.
