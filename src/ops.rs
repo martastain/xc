@@ -205,6 +205,21 @@ unsafe fn cname(p: Option<*mut libc::c_char>) -> Option<String> {
     p.filter(|p| !p.is_null()).map(|p| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
+/// lchown `path`, and with `recursive` everything under it (symlinks are changed, never followed).
+/// Errors are collected per file so one unreadable entry doesn't stop the rest.
+/// shortcut: runs on the UI thread, no progress/cancel; move to a job if huge trees make it hang.
+pub fn chown_tree(path: &Path, u: Option<u32>, g: Option<u32>, recursive: bool, errs: &mut Vec<String>) {
+    if let Err(e) = std::os::unix::fs::lchown(path, u, g) {
+        errs.push(format!("{}: {e}", path.display()));
+    }
+    if recursive && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        match std::fs::read_dir(path) {
+            Ok(es) => es.flatten().for_each(|e| chown_tree(&e.path(), u, g, true, errs)),
+            Err(e) => errs.push(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
 /// "name" or "1000" → id; "" → None (leave unchanged).
 pub fn user_id(s: &str) -> Result<Option<u32>, String> {
     lookup(s, |c| unsafe { libc::getpwnam(c).as_ref().map(|p| p.pw_uid) }, "user")
@@ -342,6 +357,15 @@ mod tests {
         assert_eq!(user_id("").unwrap(), None);
         assert_eq!(user_id("42").unwrap(), Some(42));
         assert!(user_id("no-such-user-xc").is_err());
+        // recursive chown to ourselves: walks the tree, doesn't follow the symlink out of it
+        fs::create_dir_all(t.join("d/e")).unwrap();
+        fs::write(t.join("d/e/f"), "x").unwrap();
+        std::os::unix::fs::symlink("/", t.join("d/up")).unwrap();
+        let mut errs = Vec::new();
+        chown_tree(&t, user_id(&u).unwrap(), None, true, &mut errs);
+        assert!(errs.is_empty(), "{errs:?}");
+        chown_tree(&t.join("nope"), None, None, true, &mut errs);
+        assert_eq!(errs.len(), 1);
         fs::remove_dir_all(&t).unwrap();
     }
 
