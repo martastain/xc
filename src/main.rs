@@ -66,6 +66,16 @@ pub enum Mode {
     Hosts { sel: usize, hosts: Vec<String> }, // index 0 = "Other…"
 }
 
+/// What a click on a dialog/menu region does (first matching rect wins).
+#[derive(Clone, Copy)]
+pub enum Hit {
+    Key(KeyCode),  // a button: same as pressing that key
+    Row(usize),    // list/menu item: select it, then Enter (Jobs: select only)
+    Top(usize),    // F9 bar title
+    Field(usize),  // text field; value = chars scrolled off the left
+    Inside,        // the dialog itself: swallow the click (outside = Esc)
+}
+
 /// Result of a background (remote) listing: panel, generation, location, entries, cursor target.
 type Load = (usize, u64, Loc, std::io::Result<Vec<panel::Entry>>, Option<OsString>);
 
@@ -93,7 +103,7 @@ pub struct App {
     hist: usize,
     esc: Option<Instant>,
     last_click: Option<(Instant, usize, usize)>, // panel, row: for double-click
-    buttons: Vec<(ratatui::layout::Rect, KeyCode)>, // dialog buttons on screen: click = that key
+    hits: Vec<(ratatui::layout::Rect, Hit)>, // click targets of the open dialog/menu, set by the UI
     drag_tag: Option<bool>,                       // right-drag in progress: mark (true) or unmark rows passed
     quit: bool,
 }
@@ -128,7 +138,7 @@ fn main() -> std::io::Result<()> {
         esc: None,
         last_click: None,
         drag_tag: None,
-        buttons: Vec::new(),
+        hits: Vec::new(),
         quit: false,
     };
     let (tx, rx) = mpsc::channel();
@@ -833,13 +843,7 @@ impl App {
     /// wheel = move, header click = sort (again = reverse). Shift+drag still selects text in most terminals.
     fn mouse(&mut self, m: MouseEvent, term: &mut DefaultTerminal) {
         if !matches!(self.mode, Mode::Normal) {
-            let pos = ratatui::layout::Position::new(m.column, m.row);
-            if let MouseEventKind::Down(MouseButton::Left) = m.kind
-                && let Some(&(_, key)) = self.buttons.iter().find(|(r, _)| r.contains(pos))
-            {
-                self.key(KeyEvent::new(key, KeyModifiers::NONE), term);
-            }
-            return;
+            return self.mouse_dialog(m, term);
         }
         if let (MouseEventKind::Drag(MouseButton::Right), Some(on)) = (m.kind, self.drag_tag) {
             let p = &mut self.panels[self.active];
@@ -893,6 +897,38 @@ impl App {
             }
             MouseEventKind::Down(_) => self.active = i,
             _ => {}
+        }
+    }
+
+    fn mouse_dialog(&mut self, m: MouseEvent, term: &mut DefaultTerminal) {
+        let press = |app: &mut App, code, term: &mut DefaultTerminal| app.key(KeyEvent::new(code, KeyModifiers::NONE), term);
+        match m.kind {
+            MouseEventKind::ScrollUp => return press(self, KeyCode::Up, term),
+            MouseEventKind::ScrollDown => return press(self, KeyCode::Down, term),
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return,
+        }
+        let pos = ratatui::layout::Position::new(m.column, m.row);
+        let hit = self.hits.iter().find(|(r, _)| r.contains(pos)).copied();
+        match hit {
+            None => press(self, KeyCode::Esc, term),
+            Some((_, Hit::Inside)) => {}
+            Some((_, Hit::Key(k))) => press(self, k, term),
+            Some((_, Hit::Top(t))) => self.mode = Mode::Menu { top: t, sel: 0 },
+            Some((r, Hit::Field(skip))) => {
+                if let Mode::Input { text, .. } = &mut self.mode {
+                    let col = (m.column - r.x) as usize + skip;
+                    text.cur = text.text.char_indices().nth(col).map_or(text.text.len(), |(i, _)| i);
+                }
+            }
+            Some((_, Hit::Row(i))) => {
+                match &mut self.mode {
+                    Mode::Jobs { sel } => return *sel = i,
+                    Mode::Hosts { sel, .. } | Mode::Sort { sel } | Mode::Menu { sel, .. } => *sel = i,
+                    _ => return,
+                }
+                press(self, KeyCode::Enter, term)
+            }
         }
     }
 

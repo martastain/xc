@@ -111,3 +111,8 @@ Append-only log. Format: number, date, decision, why.
     button stands for (Enter/Esc/y/n), so there's still one code path per action. Confirm has button focus
     (Tab/arrows; Enter activates the focused one, default Yes as in mc). Groundwork for the chmod/chown/
     symlink dialogs, which will need multi-field focus (not built yet).
+36. **Mouse in menus and dialogs.** The UI records click targets for the open dialog/menu (`App.hits`,
+    `Hit::{Key, Row, Top, Field, Inside}`); the first rect that contains the click wins. Buttons send their key,
+    list rows (hosts, sort, F9 items) select and activate, Jobs rows only select (buttons: Cancel job / Close),
+    F9 titles switch menus, a click in a text field moves the cursor, a click outside the dialog = Esc.
+    Wheel = Up/Down. Everything still routes through `App::key`, so mouse and keyboard can't diverge.

@@ -1,5 +1,5 @@
 use crate::panel::{Panel, SortKey};
-use crate::{App, Mode};
+use crate::{App, Hit, Mode};
 use chrono::{DateTime, Local};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -204,16 +204,18 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
 }
 
 fn draw_dialog(f: &mut Frame, app: &mut App) {
-    app.buttons.clear();
+    app.hits.clear();
     let mut input = None; // text field below the body
     let mut buttons: Vec<(&str, KeyCode, bool)> = Vec::new(); // label, key it sends, focused
+    let mut rows: Vec<usize> = Vec::new(); // list item shown on each leading body line, for clicks
     let (title, body, color): (&str, Vec<Line>, Color) = match &app.mode {
         Mode::Normal => return,
-        Mode::Menu { top, sel } => return draw_menu(f, *top, *sel),
+        Mode::Menu { top, sel } => return app.hits = draw_menu(f, *top, *sel),
         Mode::Hosts { sel, hosts } => {
             // scroll the list so the selection stays visible
             let h = (f.area().height as usize).saturating_sub(10).max(3);
             let off = sel.saturating_sub(h - 1);
+            rows = (off..hosts.len().min(off + h)).collect();
             let mut v: Vec<Line> = hosts
                 .iter()
                 .enumerate()
@@ -226,7 +228,7 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
                 })
                 .collect();
             v.push(Line::default());
-            v.push(hint("Enter connect · type a letter to jump · Esc cancel"));
+            v.push(hint("Enter/click connect · type a letter to jump · Esc cancel"));
             (" SFTP link (~/.ssh/config) ", v, LAVENDER)
         }
         Mode::Input { title, text, .. } => {
@@ -243,18 +245,19 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
             (" xc ", msg.lines().map(|l| Line::raw(l.to_string())).collect(), BLUE)
         }
         Mode::Jobs { sel } => {
-            let mut v: Vec<Line> = app
+            rows = (0..app.jobs.list.len()).collect();
+            buttons = vec![("Cancel job", KeyCode::Delete, false), ("Close", KeyCode::Esc, true)];
+            let v: Vec<Line> = app
                 .jobs
                 .list
                 .iter()
                 .enumerate()
                 .map(|(i, j)| Line::styled(j.title.clone(), if i == *sel { Style::new().bg(SURFACE1) } else { Style::new() }))
                 .collect();
-            v.push(Line::default());
-            v.push(hint("Del/F8 cancel job · Esc close"));
             (" Jobs ", v, PEACH)
         }
         Mode::Sort { sel } => {
+            rows = (0..SORTS.len()).collect();
             let cur = app.panels[app.active].sort;
             let mut v: Vec<Line> = SORTS
                 .iter()
@@ -283,6 +286,7 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
         .style(Style::new().bg(MANTLE).fg(TEXT));
     let inner = block.inner(area);
     f.render_widget(block, area);
+    let mut hits = Vec::new();
     let [body_a, field_a, _, btn_a] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(input.is_some() as u16),
@@ -291,6 +295,10 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
     ])
     .areas(inner);
     f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), body_a);
+    for (li, &item) in rows.iter().enumerate() {
+        let r = Rect { y: body_a.y + li as u16, height: 1, ..body_a }.intersection(body_a);
+        hits.push((r, Hit::Row(item)));
+    }
 
     if let Some(t) = input {
         // scroll horizontally so the cursor stays inside the field
@@ -299,6 +307,7 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
         let shown: String = t.text.chars().skip(skip).take(fw).collect();
         f.render_widget(Paragraph::new(shown).style(Style::new().fg(TEXT).bg(SURFACE0)), field_a);
         f.set_cursor_position((field_a.x + (t.col() - skip) as u16, field_a.y));
+        hits.push((field_a, Hit::Field(skip)));
     }
 
     // [ OK ] [ Cancel ], centered; focused one highlighted. Rects are kept for mouse clicks.
@@ -309,12 +318,16 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
         let r = Rect { x, y: btn_a.y, width: label.len() as u16, height: 1 }.intersection(btn_a);
         let st = if *focused { Style::new().fg(CRUST).bg(color).add_modifier(Modifier::BOLD) } else { Style::new().fg(SUBTEXT) };
         f.render_widget(Paragraph::new(label).style(st), r);
-        app.buttons.push((r, *key));
+        hits.push((r, Hit::Key(*key)));
         x += r.width + 2;
     }
+    hits.push((area, Hit::Inside));
+    app.hits = hits;
 }
 
-fn draw_menu(f: &mut Frame, top: usize, sel: usize) {
+/// Returns the click targets: titles on the bar, items in the dropdown.
+fn draw_menu(f: &mut Frame, top: usize, sel: usize) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
     use crate::menu::{items, TITLES};
     let bar = Rect { height: 1, ..f.area() };
     f.render_widget(Clear, bar);
@@ -326,6 +339,7 @@ fn draw_menu(f: &mut Frame, top: usize, sel: usize) {
             drop_x = x;
         }
         let st = if i == top { Style::new().fg(CRUST).bg(LAVENDER) } else { Style::new().fg(TEXT).bg(SURFACE0) };
+        hits.push((Rect { x, y: 0, width: t.len() as u16 + 2, height: 1 }.intersection(bar), Hit::Top(i)));
         spans.push(Span::styled(format!(" {t} "), st));
         spans.push(Span::styled("   ", Style::new().bg(SURFACE0)));
         x += t.len() as u16 + 5;
@@ -351,6 +365,13 @@ fn draw_menu(f: &mut Frame, top: usize, sel: usize) {
         .collect();
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(LAVENDER)).style(Style::new().bg(MANTLE));
     f.render_widget(Paragraph::new(lines).block(block), area);
+    for i in 0..list.len() {
+        let r = Rect { x: area.x + 1, y: area.y + 1 + i as u16, width: area.width.saturating_sub(2), height: 1 }.intersection(area);
+        hits.push((r, Hit::Row(i)));
+    }
+    hits.push((bar, Hit::Inside));
+    hits.push((area, Hit::Inside));
+    hits
 }
 
 fn hint(s: &str) -> Line<'static> {
