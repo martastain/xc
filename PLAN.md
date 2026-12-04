@@ -1,6 +1,6 @@
 # xc — plan
 
-Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + ratatui + tokio.
+Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + ratatui, std threads (no tokio).
 
 ## Principles
 - mc keybindings by default; muscle memory beats config.
@@ -44,8 +44,10 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
    Ctrl-O, sort keys, Esc+digit, Catppuccin, `notify` auto-refresh. Local fs only; all fs access lives in ops.rs + panel.rs, to become the Vfs trait in M2.
 2. ✅ **Async + archives** — task manager with progress, quick view (Ctrl-Q: text w/ syntax
    highlight, dir tree, archive listing, metadata), archive backend, pack (Alt-F5).
-3. ✅ **SFTP** — via `openssh-sftp-client` (uses system ssh: config, agent, ProxyJump, ControlMaster).
-4. **Extras** — oil-style bulk rename in $EDITOR, fuzzy jump (zoxide/fd), hotlist (Ctrl-\),
+3. ✅ **SFTP** — own SFTP v3 client over system ssh (config, agent, ProxyJump, ControlMaster); rclone remotes too.
+4. **Attributes & links** (mc Ctrl-X): chmod (C-x c), chown (C-x o), hard link (C-x l), symlink (C-x s),
+   relative symlink (C-x v). Spec: docs/M4.md.
+5. **Extras** — oil-style bulk rename in $EDITOR, fuzzy jump (zoxide/fd), hotlist (Ctrl-\),
    dir compare, TOML config for keys/colors, user menu (F2).
 
 ## Not doing (for now)
