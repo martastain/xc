@@ -148,6 +148,7 @@ fn main() -> std::io::Result<()> {
         hits: Vec::new(),
         quit: false,
     };
+    load_state(&mut app);
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx).ok();
     let mut watched: Vec<PathBuf> = Vec::new();
@@ -191,7 +192,41 @@ fn main() -> std::io::Result<()> {
     }
     shell::mouse(false);
     ratatui::restore();
+    save_state(&app);
     Ok(())
+}
+
+/// UI toggles kept across restarts: $XDG_STATE_HOME/xc/state, key=value lines.
+fn state_path() -> PathBuf {
+    let base = env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env::var("HOME").unwrap_or_default()).join(".local/state"));
+    base.join("xc/state")
+}
+
+fn load_state(app: &mut App) {
+    let Ok(text) = fs::read_to_string(state_path()) else { return };
+    for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+        let on = v.trim() == "1";
+        match k.trim() {
+            "left_hidden" => app.panels[0].show_hidden = on,
+            "right_hidden" => app.panels[1].show_hidden = on,
+            "keybar" => app.show_keybar = on,
+            _ => {}
+        }
+    }
+    for p in &mut app.panels {
+        if !p.show_hidden {
+            p.reload();
+        }
+    }
+}
+
+fn save_state(app: &App) {
+    let b = |x: bool| x as u8;
+    let text = format!("left_hidden={}\nright_hidden={}\nkeybar={}\n", b(app.panels[0].show_hidden), b(app.panels[1].show_hidden), b(app.show_keybar));
+    let path = state_path();
+    // best effort: failing to remember a toggle isn't worth an error on exit
+    let _ = path.parent().map(fs::create_dir_all);
+    let _ = fs::write(path, text);
 }
 
 impl App {

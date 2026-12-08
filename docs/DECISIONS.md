@@ -121,3 +121,7 @@ Append-only log. Format: number, date, decision, why.
     Mouse via `Hit::Item(i, skip)`. Drawing reuses the dialog field/button helpers (`draw_field`,
     `draw_buttons`). Ctrl-X is a prefix like mc (c/o/l/s/v, with or without Ctrl on the second key); the same
     commands sit in the F9 File menu as `Cmd::CtrlX`. Ops on the UI thread for now: they're single syscalls.
+38. **Persisted UI state.** Per-panel show-hidden and the key bar toggle live in `$XDG_STATE_HOME/xc/state`
+    (default `~/.local/state/xc/state`), plain `key=value` lines, read at startup, written on quit. State, not
+    config: XDG says toggles the user flips go under state. Unknown keys are ignored and write errors are
+    ignored on purpose (a forgotten toggle isn't worth an error on exit). A crash loses that session's toggles.
