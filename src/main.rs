@@ -45,7 +45,8 @@ Alt-K toggle key bar           Esc+key = Alt+key
 Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
 Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink
 cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)
-cd remote:path for rclone remotes (S3, R2, Drive, …)";
+cd remote:path for rclone remotes (S3, R2, Drive, …)
+z words = zoxide jump   zi = pick with fzf";
 
 pub enum Act {
     Copy(Vec<PathBuf>),
@@ -196,6 +197,12 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Teach zoxide about dirs visited in xc; optional, so errors (not installed) are ignored.
+fn zoxide_add(dir: PathBuf) {
+    use std::process::{Command, Stdio};
+    std::thread::spawn(move || Command::new("zoxide").arg("add").arg("--").arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status());
+}
+
 /// UI toggles kept across restarts: $XDG_STATE_HOME/xc/state, key=value lines.
 fn state_path() -> PathBuf {
     let base = env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env::var("HOME").unwrap_or_default()).join(".local/state"));
@@ -249,9 +256,16 @@ impl App {
     /// (the panel shows "loading…" and keeps its old listing until the result arrives).
     fn go(&mut self, i: usize, loc: Loc, select: Option<OsString>) {
         if !loc.is_remote() {
+            let zdir = match &loc {
+                Loc::Local(d) => Some(d.clone()),
+                _ => None,
+            };
             match self.panels[i].cd(loc) {
                 Err(e) => self.mode = Mode::Message(format!("cd: {e}")),
                 Ok(()) => {
+                    if let Some(d) = zdir {
+                        zoxide_add(d);
+                    }
                     if let Some(n) = select {
                         self.panels[i].select(&n);
                     }
@@ -1145,6 +1159,27 @@ impl App {
         }
         self.hist = self.history.len();
         let t = cmd.trim();
+        let mut words: Vec<&str> = t.split_whitespace().collect();
+        let z = if words.is_empty() { "" } else { words.remove(0) };
+        if z == "z" || z == "zi" {
+            if z == "z" && words.is_empty() {
+                return self.go(self.active, Loc::Local(PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into()))), None);
+            }
+            let mut c = std::process::Command::new("zoxide");
+            c.arg("query").args((z == "zi").then_some("-i")).arg("--").args(&words);
+            // zi: fzf draws on /dev/tty, the pick comes back on stdout
+            let out = if z == "zi" { shell::suspend(term, || c.stderr(std::process::Stdio::inherit()).output()) } else { c.output() };
+            return match out {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.mode = Mode::Message("zoxide not found".into()),
+                Err(e) => self.mode = Mode::Message(format!("{z}: {e}")),
+                Ok(o) if o.status.success() => {
+                    let d = String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string();
+                    self.go(self.active, Loc::Local(PathBuf::from(d)), None)
+                }
+                Ok(_) if z == "zi" => {} // Esc in the picker
+                Ok(_) => self.mode = Mode::Message(format!("z: no match for '{}'", words.join(" "))),
+            };
+        }
         if t == "cd" || t.starts_with("cd ") {
             let arg = t[2..].trim().trim_matches(|c| c == '\'' || c == '"');
             if let Some((dest, port, path)) = sftp::parse_remote(arg).filter(|_| !Path::new(arg).exists()) {

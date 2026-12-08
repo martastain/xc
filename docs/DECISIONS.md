@@ -127,3 +127,7 @@ Append-only log. Format: number, date, decision, why.
     ignored on purpose (a forgotten toggle isn't worth an error on exit). A crash loses that session's toggles.
 39. **Show-hidden is global.** Alt-. now flips both panels (mc's option is global too), so the state file keeps
     one `hidden=` value instead of left/right (amends 38).
+40. **Fuzzy jump = zoxide, optional.** `z`/`zi` are intercepted on the command line like `cd` (they're shell
+    functions, so `sh -c` never ran them). `z` uses `zoxide query` (no terminal needed), `zi` suspends the TUI
+    for `zoxide query -i`. Every local cd via `App::go` spawns `zoxide add` in a thread (status() reaps it), so
+    the ranking learns from xc too. No zoxide → message for z/zi, add silently skipped. No fd/fzf fallback.

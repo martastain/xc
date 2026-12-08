@@ -38,6 +38,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - Ctrl-Q quick view (replaces the other panel). Alt-J jobs list (Del cancels). Alt-K key bar.
 - Alt-. hidden files (both panels, like mc) and Alt-K key bar are remembered across restarts (`$XDG_STATE_HOME/xc/state`).
 - SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.
+- `z words` / `zi` on the command line: zoxide jump / fzf pick; xc feeds every local cd to `zoxide add`.
 
 ## Milestones
 1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, +, -, *),
