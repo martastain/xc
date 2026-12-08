@@ -1,4 +1,5 @@
 mod archive;
+mod config;
 mod form;
 mod input;
 mod jobs;
@@ -150,6 +151,7 @@ fn main() -> std::io::Result<()> {
         quit: false,
     };
     load_state(&mut app);
+    app.notices.extend(config::load());
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx).ok();
     let mut watched: Vec<PathBuf> = Vec::new();

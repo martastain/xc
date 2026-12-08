@@ -1,7 +1,8 @@
 //! Quick view (Ctrl-Q): what's under the active panel's cursor, drawn in place of the other panel.
 use crate::archive;
 use crate::panel::{Entry, Loc};
-use crate::ui::{human, perms, BLUE, OVERLAY, SUBTEXT, TEAL, TEXT};
+use crate::config::pal;
+use crate::ui::{human, perms};
 use crate::App;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -42,7 +43,7 @@ fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
                 out.extend(listing(&ix.list(&path), h));
             } else if let Some(a) = ix.find(&path) {
                 if let Some(t) = &a.link {
-                    out.push(Line::styled(format!("symlink -> {}", t.display()), Style::new().fg(TEAL)));
+                    out.push(Line::styled(format!("symlink -> {}", t.display()), Style::new().fg(pal().teal)));
                 }
                 out.push(dim("inside an archive: F3 to view, F5 to extract"));
             }
@@ -61,7 +62,7 @@ fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
                         let files = ix.entries.iter().filter(|e| !e.is_dir).count();
                         out.push(Line::styled(
                             format!("{} files, {} unpacked", files, human(ix.entries.iter().map(|e| e.size).sum())),
-                            Style::new().fg(SUBTEXT),
+                            Style::new().fg(pal().subtext),
                         ));
                         out.push(Line::default());
                         out.extend(listing(&ix.list(Path::new("")), h.saturating_sub(2)));
@@ -83,11 +84,11 @@ fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
 fn header(e: &Entry) -> Line<'static> {
     let t: chrono::DateTime<chrono::Local> = e.mtime.into();
     let size = if e.is_dir { String::new() } else { format!("{}  ", human(e.size)) };
-    Line::styled(format!("{}  {size}{}", perms(e.mode, e.is_dir), t.format("%Y-%m-%d %H:%M")), Style::new().fg(SUBTEXT))
+    Line::styled(format!("{}  {size}{}", perms(e.mode, e.is_dir), t.format("%Y-%m-%d %H:%M")), Style::new().fg(pal().subtext))
 }
 
 fn dim(s: &str) -> Line<'static> {
-    Line::styled(s.to_string(), Style::new().fg(OVERLAY))
+    Line::styled(s.to_string(), Style::new().fg(pal().overlay))
 }
 
 fn listing(entries: &[Entry], h: usize) -> Vec<Line<'static>> {
@@ -96,9 +97,9 @@ fn listing(entries: &[Entry], h: usize) -> Vec<Line<'static>> {
     let mut out = vec![dim(&format!("{} items", v.len()))];
     for e in v.iter().take(h.saturating_sub(1)) {
         out.push(if e.is_dir {
-            Line::styled(format!("/{}", e.name), Style::new().fg(BLUE))
+            Line::styled(format!("/{}", e.name), Style::new().fg(pal().blue))
         } else {
-            Line::styled(format!(" {:<40} {:>7}", e.name, human(e.size)), Style::new().fg(TEXT))
+            Line::styled(format!(" {:<40} {:>7}", e.name, human(e.size)), Style::new().fg(pal().text))
         });
     }
     out
@@ -113,7 +114,7 @@ fn file(path: &Path, h: usize) -> Vec<Line<'static>> {
     if buf.iter().take(8192).any(|&b| b == 0) {
         return hex(&buf, h);
     }
-    String::from_utf8_lossy(&buf).lines().take(h).map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(TEXT))).collect()
+    String::from_utf8_lossy(&buf).lines().take(h).map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(pal().text))).collect()
 }
 
 fn is_hex(l: &Line) -> bool {
@@ -128,9 +129,9 @@ fn hex(buf: &[u8], h: usize) -> Vec<Line<'static>> {
             let hexs: String = c.iter().map(|b| format!("{b:02x} ")).collect();
             let ascii: String = c.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect();
             Line::from(vec![
-                Span::styled(format!("{:08x}  ", i * 16), Style::new().fg(OVERLAY)),
-                Span::styled(format!("{hexs:<48} "), Style::new().fg(TEXT)),
-                Span::styled(ascii, Style::new().fg(SUBTEXT)),
+                Span::styled(format!("{:08x}  ", i * 16), Style::new().fg(pal().overlay)),
+                Span::styled(format!("{hexs:<48} "), Style::new().fg(pal().text)),
+                Span::styled(ascii, Style::new().fg(pal().subtext)),
             ])
         })
         .collect()

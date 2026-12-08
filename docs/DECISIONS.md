@@ -140,3 +140,8 @@ Append-only log. Format: number, date, decision, why.
 42. **No hotlist.** zoxide (`z`/`zi`, fed by every local cd) covers jumping to frequent dirs, so mc's Ctrl-\
     hotlist is dropped. Gap: zoxide only knows local paths; remote panels are reached with `cd host:path`
     (command history, Alt-P) or F9 → SFTP link.
+43. **Config = TOML, `toml` crate without serde derive.** `$XDG_CONFIG_HOME/xc/config.toml`, parsed into a
+    `toml::Table` and read by hand (`config.rs`), so no derive macros and clear per-key error messages. Problems
+    become startup notices; the rest of the file applies. `[colors]` overrides the 14 palette entries; the
+    palette moved from `ui.rs` consts to `config::pal()` (a `OnceLock`, set once at startup). Colors parse via
+    ratatui's `Color: FromStr`. Config (what the user writes) stays apart from state (`$XDG_STATE_HOME`, #38).

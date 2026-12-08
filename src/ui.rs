@@ -1,4 +1,5 @@
 use crate::panel::{Panel, SortKey};
+use crate::config::pal;
 use crate::{App, Hit, Mode};
 use chrono::{DateTime, Local};
 use ratatui::crossterm::event::KeyCode;
@@ -8,22 +9,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 use std::path::Path;
-
-// Catppuccin Mocha
-pub const TEXT: Color = Color::Rgb(0xcd, 0xd6, 0xf4);
-pub const SUBTEXT: Color = Color::Rgb(0xa6, 0xad, 0xc8);
-pub const OVERLAY: Color = Color::Rgb(0x6c, 0x70, 0x86);
-pub const SURFACE0: Color = Color::Rgb(0x31, 0x32, 0x44);
-pub const SURFACE1: Color = Color::Rgb(0x45, 0x47, 0x5a);
-pub const MANTLE: Color = Color::Rgb(0x18, 0x18, 0x25);
-pub const CRUST: Color = Color::Rgb(0x11, 0x11, 0x1b);
-pub const BLUE: Color = Color::Rgb(0x89, 0xb4, 0xfa);
-pub const LAVENDER: Color = Color::Rgb(0xb4, 0xbe, 0xfe);
-pub const TEAL: Color = Color::Rgb(0x94, 0xe2, 0xd5);
-pub const GREEN: Color = Color::Rgb(0xa6, 0xe3, 0xa1);
-pub const YELLOW: Color = Color::Rgb(0xf9, 0xe2, 0xaf);
-pub const PEACH: Color = Color::Rgb(0xfa, 0xb3, 0x87);
-pub const RED: Color = Color::Rgb(0xf3, 0x8b, 0xa8);
 
 pub const SORTS: [(SortKey, &str); 4] =
     [(SortKey::Name, "Name"), (SortKey::Ext, "Extension"), (SortKey::Mtime, "Modify time"), (SortKey::Size, "Size")];
@@ -51,7 +36,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let loc = &app.panels[active].loc;
     let prompt = if loc.is_remote() { format!("{}$ ", loc.title()) } else { format!("{}$ ", tilde(&loc.shell_dir())) };
     let x = cmd.x + (prompt.chars().count() + app.cmd.col()) as u16;
-    f.render_widget(Line::from(vec![Span::styled(prompt, Style::new().fg(GREEN)), Span::styled(&app.cmd.text, Style::new().fg(TEXT))]), cmd);
+    f.render_widget(Line::from(vec![Span::styled(prompt, Style::new().fg(pal().green)), Span::styled(&app.cmd.text, Style::new().fg(pal().text))]), cmd);
     if matches!(app.mode, Mode::Normal) && app.panels[active].search.is_none() {
         f.set_cursor_position((x.min(cmd.right().saturating_sub(1)), cmd.y));
     }
@@ -65,8 +50,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let pad = (area.width as usize).saturating_sub(n.len());
         f.render_widget(
             Line::from(vec![
-                Span::styled(n, Style::new().fg(TEXT)),
-                Span::styled(format!("{lab:<pad$}"), Style::new().fg(CRUST).bg(BLUE)),
+                Span::styled(n, Style::new().fg(pal().text)),
+                Span::styled(format!("{lab:<pad$}"), Style::new().fg(pal().crust).bg(pal().blue)),
             ]),
             area,
         );
@@ -79,8 +64,8 @@ fn draw_quick_view(f: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(OVERLAY))
-        .title(Span::styled(" Quick view ", Style::new().fg(SUBTEXT)));
+        .border_style(Style::new().fg(pal().overlay))
+        .title(Span::styled(" Quick view ", Style::new().fg(pal().subtext)));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let lines = crate::preview::lines(app, inner.height as usize);
@@ -101,16 +86,16 @@ fn draw_jobs(f: &mut Frame, area: Rect, app: &App) {
         };
         let cancelling = if j.p.cancelled() { "  (cancelling…)" } else { "" };
         let line = Line::from(vec![
-            Span::styled(format!(" {:<24} ", clip_left(&j.title, 24)), Style::new().fg(CRUST).bg(PEACH)),
-            Span::styled(format!(" {progress}  "), Style::new().fg(PEACH)),
-            Span::styled(format!("{cur}{cancelling}"), Style::new().fg(SUBTEXT)),
+            Span::styled(format!(" {:<24} ", clip_left(&j.title, 24)), Style::new().fg(pal().crust).bg(pal().peach)),
+            Span::styled(format!(" {progress}  "), Style::new().fg(pal().peach)),
+            Span::styled(format!("{cur}{cancelling}"), Style::new().fg(pal().subtext)),
         ]);
         f.render_widget(line, Rect { y: area.y + i as u16, height: 1, ..area });
     }
 }
 
 fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: bool) {
-    let border = if active { LAVENDER } else { OVERLAY };
+    let border = if active { pal().lavender } else { pal().overlay };
     let max = area.width.saturating_sub(6) as usize;
     // remote: always keep "host:" visible, clip the path
     let title = match (&p.loc, p.loc.title().split_once(':')) {
@@ -122,7 +107,7 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border))
-        .title(Span::styled(format!(" {title} "), if active { Style::new().fg(CRUST).bg(LAVENDER) } else { Style::new().fg(SUBTEXT) }));
+        .title(Span::styled(format!(" {title} "), if active { Style::new().fg(pal().crust).bg(pal().lavender) } else { Style::new().fg(pal().subtext) }));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [head, list, sep, status] =
@@ -142,7 +127,7 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
     let widths = [Constraint::Fill(1), Constraint::Length(7), Constraint::Length(12)];
     let arrow = if p.reverse { "↑" } else { "↓" };
     let hdr = |k: SortKey, s: &str| if p.sort == k { format!("{s}{arrow}") } else { s.to_string() };
-    let hstyle = Style::new().fg(PEACH).add_modifier(Modifier::BOLD);
+    let hstyle = Style::new().fg(pal().peach).add_modifier(Modifier::BOLD);
     let header_name = if p.sort == SortKey::Ext { hdr(SortKey::Ext, "Name (ext)") } else { hdr(SortKey::Name, "Name") };
     f.render_widget(
         Table::new([Row::new([header_name, hdr(SortKey::Size, "Size"), hdr(SortKey::Mtime, "Modified")])], widths).style(hstyle),
@@ -153,14 +138,14 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
     let rows = p.entries.iter().enumerate().skip(p.offset).take(h).map(|(i, e)| {
         let tagged = p.tagged.contains(&e.os);
         let (mark, fg) = match () {
-            _ if e.is_up() => (' ', BLUE),
-            _ if e.is_link && e.is_dir => ('~', TEAL),
-            _ if e.is_link => ('@', TEAL),
-            _ if e.is_dir => ('/', BLUE),
-            _ if e.is_exec() => ('*', GREEN),
-            _ => (' ', TEXT),
+            _ if e.is_up() => (' ', pal().blue),
+            _ if e.is_link && e.is_dir => ('~', pal().teal),
+            _ if e.is_link => ('@', pal().teal),
+            _ if e.is_dir => ('/', pal().blue),
+            _ if e.is_exec() => ('*', pal().green),
+            _ => (' ', pal().text),
         };
-        let mut st = Style::new().fg(if tagged { YELLOW } else { fg });
+        let mut st = Style::new().fg(if tagged { pal().yellow } else { fg });
         if e.is_dir || tagged {
             st = st.add_modifier(Modifier::BOLD);
         }
@@ -168,7 +153,7 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
             st = st.add_modifier(Modifier::DIM); // stale listing until the new one arrives
         }
         if i == p.cursor && active {
-            st = st.bg(SURFACE1);
+            st = st.bg(pal().surface1);
         }
         let size = if e.is_up() { "UP--DIR".into() } else if e.is_dir { "<DIR>".into() } else { human(e.size) };
         let time = if e.is_up() {
@@ -180,23 +165,23 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
         Row::new([format!("{mark}{}", e.name), format!("{size:>7}"), time]).style(st)
     });
     f.render_widget(Table::new(rows, widths), list);
-    f.render_widget(Paragraph::new("─".repeat(sep.width as usize)).style(Style::new().fg(SURFACE0)), sep);
+    f.render_widget(Paragraph::new("─".repeat(sep.width as usize)).style(Style::new().fg(pal().surface0)), sep);
 
     let line = if pending {
-        Line::styled("reading archive…", Style::new().fg(PEACH))
+        Line::styled("reading archive…", Style::new().fg(pal().peach))
     } else if let Some(t) = &p.loading {
-        Line::styled(format!("{} loading {}", spinner(), clip_left(t, status.width.saturating_sub(12) as usize)), Style::new().fg(PEACH))
+        Line::styled(format!("{} loading {}", spinner(), clip_left(t, status.width.saturating_sub(12) as usize)), Style::new().fg(pal().peach))
     } else if let Some(s) = &p.search {
-        Line::styled(format!("search: {s}"), Style::new().fg(YELLOW))
+        Line::styled(format!("search: {s}"), Style::new().fg(pal().yellow))
     } else if !p.tagged.is_empty() {
-        Line::styled(format!("{} selected, {}", p.tagged.len(), human(p.tagged_size())), Style::new().fg(YELLOW))
+        Line::styled(format!("{} selected, {}", p.tagged.len(), human(p.tagged_size())), Style::new().fg(pal().yellow))
     } else if let Some(e) = p.current().filter(|e| !e.is_up()) {
         let link = if e.is_link && matches!(p.loc, crate::panel::Loc::Local(_)) {
             std::fs::read_link(p.loc.child(&e.os)).map(|t| format!(" -> {}", t.display())).unwrap_or_default()
         } else {
             String::new()
         };
-        Line::styled(format!("{} {} {}{link}", perms(e.mode, e.is_dir), e.size, e.name), Style::new().fg(SUBTEXT))
+        Line::styled(format!("{} {} {}{link}", perms(e.mode, e.is_dir), e.size, e.name), Style::new().fg(pal().subtext))
     } else {
         Line::default()
     };
@@ -223,27 +208,27 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
                 .skip(off)
                 .take(h)
                 .map(|(i, name)| {
-                    let st = if i == *sel { Style::new().bg(SURFACE1) } else { Style::new() };
-                    let st = if i == 0 { st.fg(OVERLAY) } else { st };
+                    let st = if i == *sel { Style::new().bg(pal().surface1) } else { Style::new() };
+                    let st = if i == 0 { st.fg(pal().overlay) } else { st };
                     Line::styled(format!(" {name}"), st)
                 })
                 .collect();
             v.push(Line::default());
             v.push(hint("Enter/click connect · type a letter to jump · Esc cancel"));
-            (" SFTP link (~/.ssh/config) ", v, LAVENDER)
+            (" SFTP link (~/.ssh/config) ", v, pal().lavender)
         }
         Mode::Input { title, text, .. } => {
             input = Some(text);
             buttons = vec![("OK", KeyCode::Enter, true), ("Cancel", KeyCode::Esc, false)];
-            (title, vec![], LAVENDER)
+            (title, vec![], pal().lavender)
         }
         Mode::Confirm { msg, yes, .. } => {
             buttons = vec![("Yes", KeyCode::Char('y'), *yes), ("No", KeyCode::Char('n'), !*yes)];
-            (" Confirm ", msg.lines().map(|l| Line::raw(l.to_string())).collect(), RED)
+            (" Confirm ", msg.lines().map(|l| Line::raw(l.to_string())).collect(), pal().red)
         }
         Mode::Message(msg) => {
             buttons = vec![("OK", KeyCode::Enter, true)];
-            (" xc ", msg.lines().map(|l| Line::raw(l.to_string())).collect(), BLUE)
+            (" xc ", msg.lines().map(|l| Line::raw(l.to_string())).collect(), pal().blue)
         }
         Mode::Jobs { sel } => {
             rows = (0..app.jobs.list.len()).collect();
@@ -253,9 +238,9 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
                 .list
                 .iter()
                 .enumerate()
-                .map(|(i, j)| Line::styled(j.title.clone(), if i == *sel { Style::new().bg(SURFACE1) } else { Style::new() }))
+                .map(|(i, j)| Line::styled(j.title.clone(), if i == *sel { Style::new().bg(pal().surface1) } else { Style::new() }))
                 .collect();
-            (" Jobs ", v, PEACH)
+            (" Jobs ", v, pal().peach)
         }
         Mode::Sort { sel } => {
             rows = (0..SORTS.len()).collect();
@@ -264,13 +249,13 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
                 .iter()
                 .enumerate()
                 .map(|(i, (k, n))| {
-                    let st = if i == *sel { Style::new().bg(SURFACE1) } else { Style::new() };
+                    let st = if i == *sel { Style::new().bg(pal().surface1) } else { Style::new() };
                     Line::styled(format!("{} {n}", if *k == cur { '•' } else { ' ' }), st)
                 })
                 .collect();
             v.push(Line::default());
             v.push(hint("Enter select (again = reverse)"));
-            (" Sort by ", v, LAVENDER)
+            (" Sort by ", v, pal().lavender)
         }
     };
     let w = (f.area().width.saturating_sub(4)).min(70);
@@ -284,7 +269,7 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(color))
         .title(Span::styled(title.to_string(), Style::new().fg(color).add_modifier(Modifier::BOLD)))
-        .style(Style::new().bg(MANTLE).fg(TEXT));
+        .style(Style::new().bg(pal().mantle).fg(pal().text));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let mut hits = Vec::new();
@@ -318,7 +303,7 @@ fn draw_field(f: &mut Frame, a: Rect, t: &crate::input::TextInput, focused: bool
     let fw = a.width.max(1) as usize;
     let skip = (t.col() + 1).saturating_sub(fw);
     let shown: String = t.text.chars().skip(skip).take(fw).collect();
-    f.render_widget(Paragraph::new(shown).style(Style::new().fg(TEXT).bg(if focused { SURFACE1 } else { SURFACE0 })), a);
+    f.render_widget(Paragraph::new(shown).style(Style::new().fg(pal().text).bg(if focused { pal().surface1 } else { pal().surface0 })), a);
     if focused {
         f.set_cursor_position((a.x + (t.col() - skip) as u16, a.y));
     }
@@ -333,7 +318,7 @@ fn draw_buttons<'a>(f: &mut Frame, a: Rect, buttons: impl Iterator<Item = (&'a s
     for (label, focused) in buttons {
         let label = format!("[ {label} ]");
         let r = Rect { x, y: a.y, width: label.chars().count() as u16, height: 1 }.intersection(a);
-        let st = if focused { Style::new().fg(CRUST).bg(color).add_modifier(Modifier::BOLD) } else { Style::new().fg(SUBTEXT) };
+        let st = if focused { Style::new().fg(pal().crust).bg(color).add_modifier(Modifier::BOLD) } else { Style::new().fg(pal().subtext) };
         f.render_widget(Paragraph::new(label).style(st), r);
         out.push(r);
         x += r.width + 2;
@@ -367,9 +352,9 @@ fn draw_form(f: &mut Frame, fm: &crate::form::Form) -> Vec<(Rect, Hit)> {
     f.render_widget(Clear, area);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(LAVENDER))
-        .title(Span::styled(fm.title.clone(), Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD)))
-        .style(Style::new().bg(MANTLE).fg(TEXT));
+        .border_style(Style::new().fg(pal().lavender))
+        .title(Span::styled(fm.title.clone(), Style::new().fg(pal().lavender).add_modifier(Modifier::BOLD)))
+        .style(Style::new().bg(pal().mantle).fg(pal().text));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let mut hits = Vec::new();
@@ -383,16 +368,16 @@ fn draw_form(f: &mut Frame, fm: &crate::form::Form) -> Vec<(Rect, Hit)> {
         for &i in idx {
             let focused = fm.focus == i;
             match &fm.items[i] {
-                Item::Note(t) => f.render_widget(Paragraph::new(clip_left(t, row.width as usize)).style(Style::new().fg(SUBTEXT)), row),
+                Item::Note(t) => f.render_widget(Paragraph::new(clip_left(t, row.width as usize)).style(Style::new().fg(pal().subtext)), row),
                 Item::Text { input, .. } if *field_line => {
                     let skip = draw_field(f, row, input, focused);
                     hits.push((row, Hit::Item(i, skip)));
                 }
-                Item::Text { label, .. } => f.render_widget(Paragraph::new(label.as_str()).style(Style::new().fg(if focused { LAVENDER } else { TEXT })), row),
+                Item::Text { label, .. } => f.render_widget(Paragraph::new(label.as_str()).style(Style::new().fg(if focused { pal().lavender } else { pal().text })), row),
                 Item::Check { label, on, .. } => {
                     let s = format!("[{}] {label}", if *on { 'x' } else { ' ' });
                     let r = Rect { x, width: s.chars().count() as u16, ..row }.intersection(row);
-                    let st = if focused { Style::new().fg(CRUST).bg(LAVENDER) } else { Style::new().fg(TEXT) };
+                    let st = if focused { Style::new().fg(pal().crust).bg(pal().lavender) } else { Style::new().fg(pal().text) };
                     f.render_widget(Paragraph::new(s).style(st), r);
                     hits.push((r, Hit::Item(i, 0)));
                     x += 18; // fixed columns so the rows line up
@@ -406,7 +391,7 @@ fn draw_form(f: &mut Frame, fm: &crate::form::Form) -> Vec<(Rect, Hit)> {
         Item::Button { label, .. } => (*label, fm.focus == i),
         _ => ("", false),
     });
-    for (r, &i) in draw_buttons(f, btn_row, labels, LAVENDER).into_iter().zip(&btns) {
+    for (r, &i) in draw_buttons(f, btn_row, labels, pal().lavender).into_iter().zip(&btns) {
         hits.push((r, Hit::Item(i, 0)));
     }
     hits.push((area, Hit::Inside));
@@ -419,20 +404,20 @@ fn draw_menu(f: &mut Frame, top: usize, sel: usize) -> Vec<(Rect, Hit)> {
     use crate::menu::{items, TITLES};
     let bar = Rect { height: 1, ..f.area() };
     f.render_widget(Clear, bar);
-    let mut spans = vec![Span::styled("  ", Style::new().bg(SURFACE0))];
+    let mut spans = vec![Span::styled("  ", Style::new().bg(pal().surface0))];
     let mut x = 2u16;
     let mut drop_x = 2u16;
     for (i, t) in TITLES.iter().enumerate() {
         if i == top {
             drop_x = x;
         }
-        let st = if i == top { Style::new().fg(CRUST).bg(LAVENDER) } else { Style::new().fg(TEXT).bg(SURFACE0) };
+        let st = if i == top { Style::new().fg(pal().crust).bg(pal().lavender) } else { Style::new().fg(pal().text).bg(pal().surface0) };
         hits.push((Rect { x, y: 0, width: t.len() as u16 + 2, height: 1 }.intersection(bar), Hit::Top(i)));
         spans.push(Span::styled(format!(" {t} "), st));
-        spans.push(Span::styled("   ", Style::new().bg(SURFACE0)));
+        spans.push(Span::styled("   ", Style::new().bg(pal().surface0)));
         x += t.len() as u16 + 5;
     }
-    f.render_widget(Line::from(spans).style(Style::new().bg(SURFACE0)), bar);
+    f.render_widget(Line::from(spans).style(Style::new().bg(pal().surface0)), bar);
 
     let list = items(top);
     let w = list.iter().map(|it| it.label.chars().count() + it.key.len() + 4).max().unwrap_or(10) as u16 + 2;
@@ -444,14 +429,14 @@ fn draw_menu(f: &mut Frame, top: usize, sel: usize) -> Vec<(Rect, Hit)> {
         .enumerate()
         .map(|(i, it)| {
             let pad = inner_w.saturating_sub(it.label.chars().count() + it.key.len() + 2);
-            let bg = if i == sel { SURFACE1 } else { MANTLE };
+            let bg = if i == sel { pal().surface1 } else { pal().mantle };
             Line::from(vec![
-                Span::styled(format!(" {}{}", it.label, " ".repeat(pad)), Style::new().fg(TEXT).bg(bg)),
-                Span::styled(format!("{} ", it.key), Style::new().fg(OVERLAY).bg(bg)),
+                Span::styled(format!(" {}{}", it.label, " ".repeat(pad)), Style::new().fg(pal().text).bg(bg)),
+                Span::styled(format!("{} ", it.key), Style::new().fg(pal().overlay).bg(bg)),
             ])
         })
         .collect();
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(LAVENDER)).style(Style::new().bg(MANTLE));
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(pal().lavender)).style(Style::new().bg(pal().mantle));
     f.render_widget(Paragraph::new(lines).block(block), area);
     for i in 0..list.len() {
         let r = Rect { x: area.x + 1, y: area.y + 1 + i as u16, width: area.width.saturating_sub(2), height: 1 }.intersection(area);
@@ -463,7 +448,7 @@ fn draw_menu(f: &mut Frame, top: usize, sel: usize) -> Vec<(Rect, Hit)> {
 }
 
 fn hint(s: &str) -> Line<'static> {
-    Line::styled(s.to_string(), Style::new().fg(OVERLAY))
+    Line::styled(s.to_string(), Style::new().fg(pal().overlay))
 }
 
 pub fn tilde(p: &Path) -> String {

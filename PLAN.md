@@ -51,7 +51,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 4. ✅ **Attributes & links** (mc Ctrl-X): chmod (C-x c), chown (C-x o), hard link (C-x l), symlink (C-x s),
    relative symlink (C-x v). Spec: docs/M4.md.
 5. **Extras** — oil-style bulk rename in $EDITOR, `z`/`zi` jump via zoxide,
-   dir compare, TOML config for keys/colors, user menu (F2). Spec: docs/M5.md.
+   dir compare, TOML config (`~/.config/xc/config.toml`: colors ✅, keys later), user menu (F2). Spec: docs/M5.md.
 
 ## Not doing (for now)
 - Hotlist (mc Ctrl-\): `z`/`zi` via zoxide covers it.

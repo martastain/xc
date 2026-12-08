@@ -11,6 +11,7 @@ libc = "0.2.191"
 notify = "9.0.0"
 ratatui = "0.30.2"
 tar = "0.4.46"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "std", "serde"] }
 xz2 = "0.1.7"
 zip = { version = "9.9.0", features = ["chrono"] }
 zstd = "0.14.5"
