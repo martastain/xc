@@ -125,3 +125,5 @@ Append-only log. Format: number, date, decision, why.
     (default `~/.local/state/xc/state`), plain `key=value` lines, read at startup, written on quit. State, not
     config: XDG says toggles the user flips go under state. Unknown keys are ignored and write errors are
     ignored on purpose (a forgotten toggle isn't worth an error on exit). A crash loses that session's toggles.
+39. **Show-hidden is global.** Alt-. now flips both panels (mc's option is global too), so the state file keeps
+    one `hidden=` value instead of left/right (amends 38).

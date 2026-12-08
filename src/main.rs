@@ -207,8 +207,7 @@ fn load_state(app: &mut App) {
     for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
         let on = v.trim() == "1";
         match k.trim() {
-            "left_hidden" => app.panels[0].show_hidden = on,
-            "right_hidden" => app.panels[1].show_hidden = on,
+            "hidden" => app.panels.iter_mut().for_each(|p| p.show_hidden = on),
             "keybar" => app.show_keybar = on,
             _ => {}
         }
@@ -222,7 +221,7 @@ fn load_state(app: &mut App) {
 
 fn save_state(app: &App) {
     let b = |x: bool| x as u8;
-    let text = format!("left_hidden={}\nright_hidden={}\nkeybar={}\n", b(app.panels[0].show_hidden), b(app.panels[1].show_hidden), b(app.show_keybar));
+    let text = format!("hidden={}\nkeybar={}\n", b(app.panels[0].show_hidden), b(app.show_keybar));
     let path = state_path();
     // best effort: failing to remember a toggle isn't worth an error on exit
     let _ = path.parent().map(fs::create_dir_all);
@@ -655,9 +654,12 @@ impl App {
                 _ => self.mode = Mode::Jobs { sel: 0 },
             },
             KeyCode::Char('.') if alt => {
-                let p = self.panel();
-                p.show_hidden = !p.show_hidden;
-                p.reload();
+                // global like mc's option, so one stored value covers both panels
+                let on = !self.panel().show_hidden;
+                for p in &mut self.panels {
+                    p.show_hidden = on;
+                    p.reload();
+                }
             }
             KeyCode::Char(c @ ('a' | 'A')) if alt => {
                 let i = if c == 'A' || k.modifiers.contains(KeyModifiers::SHIFT) { self.active ^ 1 } else { self.active };
