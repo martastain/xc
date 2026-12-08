@@ -137,3 +137,6 @@ Append-only log. Format: number, date, decision, why.
     `ops::rename_apply` moves everything to `.xc-rename-<pid>-<i>` first and then to the final names, so swaps
     and cycles work; it re-checks each target right before the rename (fs::rename would replace), and puts a
     file back under its old name if it can't reach the new one. Local only; non-UTF-8/newline names refused.
+42. **No hotlist.** zoxide (`z`/`zi`, fed by every local cd) covers jumping to frequent dirs, so mc's Ctrl-\
+    hotlist is dropped. Gap: zoxide only knows local paths; remote panels are reached with `cd host:path`
+    (command history, Alt-P) or F9 → SFTP link.
