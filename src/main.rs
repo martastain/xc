@@ -119,6 +119,10 @@ pub struct App {
 }
 
 fn main() -> std::io::Result<()> {
+    if env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
+        println!("xc {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let cwd = env::current_dir().unwrap_or_else(|_| "/".into());
     let (ix_tx, ix_rx) = mpsc::channel();
     let (bat_tx, bat_rx) = mpsc::channel();

@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    branches: [ "main" ]
+  # Manual release: fast-forward main to develop and release it
+  workflow_dispatch:
+
+jobs:
+  merge:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fast-forward main to develop
+        id: merge
+        run: |
+          version=$(git show origin/develop:Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+          if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+            echo "::error::v$version is already released: bump the version on develop first"
+            exit 1
+          fi
+          if ! git merge --ff-only origin/develop; then
+            echo "::error::main has commits develop doesn't: merge main into develop first"
+            exit 1
+          fi
+          git push origin main
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: merge
+    # merge is skipped on a push to main
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.merge.outputs.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Get the version
+        id: version
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Test and build
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          tar czf xc-${{ steps.version.outputs.version }}-x86_64-linux.tar.gz -C target/release xc
+
+      - name: Create a release
+        uses: ncipollo/release-action@v1
+        with:
+          tag: v${{ steps.version.outputs.version }}
+          # on a manual run github.sha is the commit the run started from
+          commit: ${{ needs.merge.outputs.sha || github.sha }}
+          name: xc ${{ steps.version.outputs.version }}
+          artifacts: xc-*.tar.gz
+          allowUpdates: true
+          replacesArtifacts: true
+          generateReleaseNotes: true
+
+  bump:
+    needs: release
+    if: ${{ !failure() && !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Bump the patch version on develop
+        run: |
+          released=${{ needs.release.outputs.version }}
+          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$current" != "$released" ]; then
+            echo "develop is already at $current, nothing to bump"
+            exit 0
+          fi
+          next=$(echo "$released" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }')
+          sed -i "0,/^version = \".*\"$/s//version = \"$next\"/" Cargo.toml
+          cargo update --workspace
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Bump version to $next"
+          git push origin develop

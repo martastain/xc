@@ -2,6 +2,8 @@
 name = "xc"
 version = "0.1.0"
 edition = "2024"
+description = "Two-panel TUI file manager: Midnight Commander keys, SFTP, archives"
+repository = "https://github.com/martastain/xc"
 
 [dependencies]
 bzip2 = "0.6.1"

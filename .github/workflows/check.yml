@@ -1,0 +1,19 @@
+name: Check
+
+on:
+  push:
+    branches: [ "develop" ]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # the ssh/rclone tests skip themselves when localhost ssh / rclone aren't there
+      - run: cargo clippy --locked -- -D warnings
+      - run: cargo test --locked

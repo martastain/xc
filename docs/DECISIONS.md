@@ -151,3 +151,9 @@ Append-only log. Format: number, date, decision, why.
     `%s` is how commands act on the selection. Commands go through the same path as the command line
     (`exec_line`: cd/z built-ins, local shell, ssh on remote panels) but skip history. No `%{prompt}`,
     conditions or per-dir menus yet: add when a real item needs them.
+45. **Branches, versions, releases (as nebula).** `develop` is the default branch; `main` = released code.
+    Version lives in Cargo.toml (`xc --version` prints it). The manual *Release* workflow fast-forwards main to
+    develop (refuses if the tag exists or main diverged), and the push to main tests, builds a glibc
+    x86_64-linux binary and publishes release `v<version>` with generated notes. Unlike nebula it then bumps
+    the patch version on develop (only if develop still has the released version), so the next release
+    needs no manual step; bump minor/major by hand. `check.yml` runs clippy (-D warnings) + tests on develop/PRs.
