@@ -42,7 +42,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - Ctrl-X r: bulk rename in $EDITOR (tagged files, else the whole dir; one name per line).
 
 ## Milestones
-1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, +, -, *),
+1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, Shift-Up/Down, +, -, *),
    F3 view, F4 edit, F5 copy, F6 move, F7 mkdir, F8 delete, F10 quit, command line,
    Ctrl-O, sort keys, Esc+digit, Catppuccin, `notify` auto-refresh. Local fs only; all fs access lives in ops.rs + panel.rs, to become the Vfs trait in M2.
 2. ✅ **Async + archives** — task manager with progress, quick view (Ctrl-Q: text w/ syntax

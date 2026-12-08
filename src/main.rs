@@ -35,7 +35,7 @@ F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
 F7 mkdir     F8 delete   F9 menu     F10 quit    Esc+digit = F-key
 Tab other panel   Enter open/run/xdg-open   Ctrl-PgUp parent dir
 Mouse: double-click = Enter, right-drag = mark, header = sort, Shift+drag = copy text
-Ins / Ctrl-T select   + select glob   - unselect glob   * invert
+Ins / Ctrl-T / Shift-Up/Down select   + select glob   - unselect glob   * invert
 Ctrl-S / Alt-S quick search (again = next)
 Ctrl-F3 name  Ctrl-F4 ext  Ctrl-F5 time  Ctrl-F6 size (again = reverse)
 Ctrl-O shell (panel follows its cwd)   Ctrl-R reload   Ctrl-U swap panels
@@ -620,6 +620,8 @@ impl App {
             KeyCode::F(n) if !ctrl && !alt => self.fkey(n, term),
             KeyCode::Char(c @ '0'..='9') if alt => self.fkey(fnum(c), term),
             KeyCode::Tab => self.active ^= 1,
+            KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.panel().toggle_tag(-1),
+            KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.panel().toggle_tag(1),
             KeyCode::Up => self.panel().move_by(-1),
             KeyCode::Down => self.panel().move_by(1),
             KeyCode::PageUp if ctrl => {
@@ -638,8 +640,8 @@ impl App {
             }
             KeyCode::Enter if !self.cmd.text.trim().is_empty() => self.run_command(term),
             KeyCode::Enter => self.open(term),
-            KeyCode::Insert => self.panel().toggle_tag(),
-            KeyCode::Char('t') if ctrl => self.panel().toggle_tag(),
+            KeyCode::Insert => self.panel().toggle_tag(1),
+            KeyCode::Char('t') if ctrl => self.panel().toggle_tag(1),
             KeyCode::Char('s') if ctrl || alt => self.panel().search = Some(String::new()),
             KeyCode::Char('r') if ctrl => self.reload_all(),
             KeyCode::Char('u') if ctrl => self.panels.swap(0, 1),

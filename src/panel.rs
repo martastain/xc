@@ -312,14 +312,15 @@ impl Panel {
         }
     }
 
-    pub fn toggle_tag(&mut self) {
+    /// Toggle the current entry's tag, then move by `d` (Ins/Ctrl-T/Shift-Down: 1, Shift-Up: -1).
+    pub fn toggle_tag(&mut self, d: isize) {
         if let Some(e) = self.current().filter(|e| !e.is_up()) {
             let n = e.os.clone();
             if !self.tagged.remove(&n) {
                 self.tagged.insert(n);
             }
         }
-        self.move_by(1);
+        self.move_by(d);
     }
 
     /// mc semantics: patterns and inversion touch files only, not dirs.
