@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "xc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bzip2",
  "chrono",

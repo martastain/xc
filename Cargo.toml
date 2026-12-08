@@ -1,6 +1,6 @@
 [package]
 name = "xc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Two-panel TUI file manager: Midnight Commander keys, SFTP, archives"
 repository = "https://github.com/martastain/xc"
