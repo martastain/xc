@@ -145,3 +145,9 @@ Append-only log. Format: number, date, decision, why.
     become startup notices; the rest of the file applies. `[colors]` overrides the 14 palette entries; the
     palette moved from `ui.rs` consts to `config::pal()` (a `OnceLock`, set once at startup). Colors parse via
     ratatui's `Color: FromStr`. Config (what the user writes) stays apart from state (`$XDG_STATE_HOME`, #38).
+44. **User menu (F2) from config.toml.** Items = built-ins (`Run::Pack` reuses the Alt-F5 dialog; diff, du as
+    shell commands) followed by `[[menu]]` entries (key, label, cmd), so it's useful with no config and the
+    user only adds. mc's macro letters (%f %d %s %t, uppercase = other panel) with every value shell-quoted;
+    `%s` is how commands act on the selection. Commands go through the same path as the command line
+    (`exec_line`: cd/z built-ins, local shell, ssh on remote panels) but skip history. No `%{prompt}`,
+    conditions or per-dir menus yet: add when a real item needs them.

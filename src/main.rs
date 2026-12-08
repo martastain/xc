@@ -44,6 +44,7 @@ Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
 Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
+F2 user menu (built-ins + [[menu]] in ~/.config/xc/config.toml; %f %d %s %t, uppercase = other panel)
 Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink  r bulk rename in $EDITOR
 cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)
 cd remote:path for rclone remotes (S3, R2, Drive, …)
@@ -70,6 +71,7 @@ pub enum Mode {
     Jobs { sel: usize },
     Menu { top: usize, sel: usize },
     Hosts { sel: usize, hosts: Vec<String> }, // index 0 = "Other…"
+    UserMenu { sel: usize },                  // F2, items in config::get().menu
 }
 
 /// What a click on a dialog/menu region does (first matching rect wins).
@@ -534,6 +536,25 @@ impl App {
                 }
                 self.mode = Mode::Hosts { sel, hosts };
             }
+            Mode::UserMenu { mut sel } => {
+                let items = &config::get().menu;
+                let n = items.len();
+                match k.code {
+                    KeyCode::Up => sel = (sel + n - 1) % n,
+                    KeyCode::Down => sel = (sel + 1) % n,
+                    KeyCode::PageUp | KeyCode::Home => sel = 0,
+                    KeyCode::PageDown | KeyCode::End => sel = n - 1,
+                    KeyCode::Esc | KeyCode::F(2) | KeyCode::F(10) => return,
+                    KeyCode::Enter => return self.run_user_item(sel, term),
+                    KeyCode::Char(c) => {
+                        if let Some(i) = items.iter().position(|it| it.key == Some(c)) {
+                            return self.run_user_item(i, term);
+                        }
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::UserMenu { sel };
+            }
             Mode::Sort { mut sel } => {
                 let pick = match k.code {
                     KeyCode::Up => {
@@ -714,6 +735,7 @@ impl App {
         let what = what(&targets);
         match n {
             1 => self.mode = Mode::Message(HELP.into()),
+            2 => self.mode = Mode::UserMenu { sel: 0 },
             3 | 4 => {
                 let p = &self.panels[self.active];
                 let Some(e) = p.current() else { return };
@@ -1012,7 +1034,7 @@ impl App {
             Some((_, Hit::Row(i))) => {
                 match &mut self.mode {
                     Mode::Jobs { sel } => return *sel = i,
-                    Mode::Hosts { sel, .. } | Mode::Sort { sel } | Mode::Menu { sel, .. } => *sel = i,
+                    Mode::Hosts { sel, .. } | Mode::Sort { sel } | Mode::Menu { sel, .. } | Mode::UserMenu { sel } => *sel = i,
                     _ => return,
                 }
                 press(self, KeyCode::Enter, term)
@@ -1208,6 +1230,28 @@ impl App {
             self.history.push(cmd.clone());
         }
         self.hist = self.history.len();
+        self.exec_line(term, cmd);
+    }
+
+    fn run_user_item(&mut self, i: usize, term: &mut DefaultTerminal) {
+        match &config::get().menu[i].run {
+            config::Run::Pack => self.start_pack(),
+            config::Run::Shell(_) if self.panel().loc.is_archive() => self.read_only(),
+            config::Run::Shell(cmd) => {
+                let side = |p: &Panel| menu::Side {
+                    dir: p.loc.shell_dir().display().to_string(),
+                    file: p.current().filter(|e| !e.is_up()).map(|e| e.name.clone()).unwrap_or_default(),
+                    // shortcut: non-UTF-8 names go in lossily; rename such files first
+                    tagged: p.entries.iter().filter(|e| p.tagged.contains(&e.os)).map(|e| e.name.clone()).collect(),
+                };
+                let line = menu::expand(cmd, &side(&self.panels[self.active]), &side(&self.panels[self.active ^ 1]), quote);
+                self.exec_line(term, line);
+            }
+        }
+    }
+
+    /// Run a command line in the active panel: cd/z built-ins, else the shell (over ssh on remote panels).
+    fn exec_line(&mut self, term: &mut DefaultTerminal, cmd: String) {
         let t = cmd.trim();
         let mut words: Vec<&str> = t.split_whitespace().collect();
         let z = if words.is_empty() { "" } else { words.remove(0) };

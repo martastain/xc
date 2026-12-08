@@ -39,6 +39,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - Alt-. hidden files (both panels, like mc) and Alt-K key bar are remembered across restarts (`$XDG_STATE_HOME/xc/state`).
 - SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.
 - `z words` / `zi` on the command line: zoxide jump / fzf pick; xc feeds every local cd to `zoxide add`.
+- F2 user menu: built-ins (pack, diff, du) + `[[menu]]` from config.toml; mc macros %f %d %s %t (uppercase = other panel).
 - Ctrl-X r: bulk rename in $EDITOR (tagged files, else the whole dir; one name per line).
 
 ## Milestones
@@ -51,7 +52,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 4. ✅ **Attributes & links** (mc Ctrl-X): chmod (C-x c), chown (C-x o), hard link (C-x l), symlink (C-x s),
    relative symlink (C-x v). Spec: docs/M4.md.
 5. **Extras** — oil-style bulk rename in $EDITOR, `z`/`zi` jump via zoxide,
-   dir compare, TOML config (`~/.config/xc/config.toml`: colors ✅, keys later), user menu (F2). Spec: docs/M5.md.
+   dir compare, TOML config (`~/.config/xc/config.toml`: colors ✅, keys later), user menu (F2) ✅. Spec: docs/M5.md.
 
 ## Not doing (for now)
 - Hotlist (mc Ctrl-\): `z`/`zi` via zoxide covers it.

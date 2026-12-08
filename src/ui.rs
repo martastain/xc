@@ -242,6 +242,21 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
                 .collect();
             (" Jobs ", v, pal().peach)
         }
+        Mode::UserMenu { sel } => {
+            let items = &crate::config::get().menu;
+            rows = (0..items.len()).collect();
+            let mut v: Vec<Line> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let st = if i == *sel { Style::new().bg(pal().surface1) } else { Style::new() };
+                    Line::from(vec![Span::styled(format!(" {} ", it.key.unwrap_or(' ')), st.fg(pal().peach)), Span::styled(format!(" {}", it.label), st)])
+                })
+                .collect();
+            v.push(Line::default());
+            v.push(hint("key/Enter run · Esc cancel · own items: [[menu]] in config.toml"));
+            (" User menu ", v, pal().lavender)
+        }
         Mode::Sort { sel } => {
             rows = (0..SORTS.len()).collect();
             let cur = app.panels[app.active].sort;

@@ -44,10 +44,41 @@ impl Default for Palette {
     }
 }
 
-static PALETTE: OnceLock<Palette> = OnceLock::new();
+/// F2 user menu entry.
+pub struct UserItem {
+    pub key: Option<char>,
+    pub label: String,
+    pub run: Run,
+}
+
+pub enum Run {
+    Pack,          // the built-in pack dialog (Alt-F5)
+    Shell(String), // command line with mc-style %-macros, see menu::expand
+}
+
+#[derive(Default)]
+pub struct Config {
+    pub palette: Palette,
+    pub menu: Vec<UserItem>, // built-ins first, then [[menu]] from the file
+}
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+pub fn get() -> &'static Config {
+    CONFIG.get_or_init(|| Config { palette: Palette::default(), menu: builtin_menu() })
+}
 
 pub fn pal() -> &'static Palette {
-    PALETTE.get_or_init(Palette::default)
+    &get().palette
+}
+
+fn builtin_menu() -> Vec<UserItem> {
+    let sh = |key, label: &str, cmd: &str| UserItem { key: Some(key), label: label.into(), run: Run::Shell(cmd.into()) };
+    vec![
+        UserItem { key: Some('a'), label: "Create archive from selection".into(), run: Run::Pack },
+        sh('d', "Diff with the same file in the other panel", "diff -u %f %D/%f | ${PAGER:-less}"),
+        sh('u', "Disk usage of selection", "du -sh %s"),
+    ]
 }
 
 pub fn path() -> PathBuf {
@@ -58,20 +89,29 @@ pub fn path() -> PathBuf {
 /// Read the config file and install it; returns problems to show the user (the rest still applies).
 pub fn load() -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path()) else { return Vec::new() };
-    let (palette, errs) = parse(&text);
-    let _ = PALETTE.set(palette);
+    let (config, errs) = parse(&text);
+    let _ = CONFIG.set(config);
     errs
 }
 
-fn parse(text: &str) -> (Palette, Vec<String>) {
-    let mut p = Palette::default();
+fn parse(text: &str) -> (Config, Vec<String>) {
+    let mut c = Config { palette: Palette::default(), menu: builtin_menu() };
     let mut errs = Vec::new();
     let table: toml::Table = match text.parse() {
         Ok(t) => t,
-        Err(e) => return (p, vec![format!("config.toml: {e}")]),
+        Err(e) => return (c, vec![format!("config.toml: {e}")]),
     };
+    let p = &mut c.palette;
     for (section, v) in &table {
         match (section.as_str(), v) {
+            ("menu", toml::Value::Array(items)) => {
+                for (i, it) in items.iter().enumerate() {
+                    match user_item(it) {
+                        Ok(item) => c.menu.push(item),
+                        Err(e) => errs.push(format!("config.toml: menu #{}: {e}", i + 1)),
+                    }
+                }
+            }
             ("colors", toml::Value::Table(colors)) => {
                 for (name, v) in colors {
                     let slot = match name.as_str() {
@@ -104,7 +144,24 @@ fn parse(text: &str) -> (Palette, Vec<String>) {
             _ => errs.push(format!("config.toml: unknown section '{section}'")),
         }
     }
-    (p, errs)
+    (c, errs)
+}
+
+/// `[[menu]]` table: label + cmd required, key optional (one character).
+fn user_item(v: &toml::Value) -> Result<UserItem, String> {
+    let t = v.as_table().ok_or("expected a table")?;
+    if let Some(k) = t.keys().find(|k| !["key", "label", "cmd"].contains(&k.as_str())) {
+        return Err(format!("unknown field '{k}'"));
+    }
+    let s = |f: &str| t.get(f).map(|v| v.as_str().map(str::to_string).ok_or(format!("{f}: expected a string"))).transpose();
+    let key = match s("key")? {
+        None => None,
+        Some(k) if k.chars().count() == 1 => k.chars().next(),
+        Some(k) => return Err(format!("key: one character, got '{k}'")),
+    };
+    let label = s("label")?.ok_or("label missing")?;
+    let cmd = s("cmd")?.ok_or("cmd missing")?;
+    Ok(UserItem { key, label, run: Run::Shell(cmd) })
 }
 
 #[cfg(test)]
@@ -113,11 +170,21 @@ mod tests {
 
     #[test]
     fn colors() {
-        let (p, errs) = parse("[colors]\nblue = \"#010203\"\nred = \"green\"\nbogus = \"#000000\"\ntext = 5\n[nope]\n");
+        let (c, errs) = parse("[colors]\nblue = \"#010203\"\nred = \"green\"\nbogus = \"#000000\"\ntext = 5\n[nope]\n");
+        let p = c.palette;
         assert_eq!(p.blue, Color::Rgb(1, 2, 3));
         assert_eq!(p.red, Color::Green);
         assert_eq!(p.text, Palette::default().text);
         assert_eq!(errs.len(), 3, "{errs:?}");
         assert_eq!(parse("[colors").1.len(), 1);
+    }
+
+    #[test]
+    fn menu() {
+        let n = builtin_menu().len();
+        let (c, errs) = parse("[[menu]]\nkey = \"g\"\nlabel = \"Git log\"\ncmd = \"git log %f\"\n[[menu]]\nlabel = \"no cmd\"\n[[menu]]\nkey = \"gg\"\nlabel = \"x\"\ncmd = \"y\"\n");
+        assert_eq!(c.menu.len(), n + 1);
+        assert!(matches!(&c.menu[n], UserItem { key: Some('g'), run: Run::Shell(s), .. } if s == "git log %f"));
+        assert_eq!(errs.len(), 2, "{errs:?}");
     }
 }
