@@ -226,6 +226,61 @@ fn lookup(s: &str, by_name: impl FnOnce(*const libc::c_char) -> Option<u32>, wha
     by_name(c.as_ptr()).map(Some).ok_or_else(|| format!("no such {what}: {s}"))
 }
 
+/// Bulk rename: `edited` holds one new name per line for `old` (same order). Returns only the changed pairs;
+/// Err explains why the whole edit is refused (nothing is renamed then).
+pub fn rename_plan(dir: &Path, old: &[String], edited: &str) -> Result<Vec<(String, String)>, String> {
+    let mut new: Vec<&str> = edited.lines().collect();
+    while new.last() == Some(&"") {
+        new.pop();
+    }
+    if new.len() != old.len() {
+        return Err(format!("{} names for {} files: lines can't be added or removed", new.len(), old.len()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for n in &new {
+        if n.is_empty() || *n == "." || *n == ".." || n.contains('/') {
+            return Err(format!("bad name: '{n}'"));
+        }
+        if !seen.insert(*n) {
+            return Err(format!("two files would be named '{n}'"));
+        }
+    }
+    let pairs: Vec<(String, String)> = old.iter().zip(new).filter(|(o, n)| o.as_str() != *n).map(|(o, n)| (o.clone(), n.to_string())).collect();
+    for (_, n) in &pairs {
+        // a target may be one of the renamed files (swap), never some other existing file
+        if !old.iter().any(|o| o == n) && dir.join(n).symlink_metadata().is_ok() {
+            return Err(format!("'{n}' already exists"));
+        }
+    }
+    Ok(pairs)
+}
+
+/// Apply a rename_plan in two steps via temp names, so swaps and cycles work. Errors are collected;
+/// a file that can't reach its new name goes back to its old one.
+pub fn rename_apply(dir: &Path, pairs: &[(String, String)]) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut staged = Vec::new();
+    for (i, (o, n)) in pairs.iter().enumerate() {
+        let t = dir.join(format!(".xc-rename-{}-{i}", std::process::id()));
+        match std::fs::rename(dir.join(o), &t) {
+            Ok(()) => staged.push((t, o, n)),
+            Err(e) => errs.push(format!("{o}: {e}")),
+        }
+    }
+    for (t, o, n) in staged {
+        let dest = dir.join(n);
+        // fs::rename would replace; something may have appeared since the plan was checked
+        let r = if dest.symlink_metadata().is_ok() { Err(io::Error::from(io::ErrorKind::AlreadyExists)) } else { std::fs::rename(&t, &dest) };
+        if let Err(e) = r {
+            errs.push(format!("{o} → {n}: {e}"));
+            if let Err(e) = std::fs::rename(&t, dir.join(o)) {
+                errs.push(format!("{o} left as {}: {e}", t.display()));
+            }
+        }
+    }
+    errs
+}
+
 #[cfg(test)]
 pub fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xc-test-{}-{name}", std::process::id()));
@@ -242,6 +297,29 @@ mod tests {
 
     fn lplan(srcs: &[PathBuf], dest: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
         plan(srcs, dest, dest.is_dir(), true)
+    }
+
+    #[test]
+    fn bulk_rename() {
+        let t = tmp("bulk");
+        for n in ["a", "b", "c", "other"] {
+            fs::write(t.join(n), n).unwrap();
+        }
+        let old: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        assert!(rename_plan(&t, &old, "a\nb\n").unwrap_err().contains("removed"));
+        assert!(rename_plan(&t, &old, "x\nx\nc").unwrap_err().contains("two files"));
+        assert!(rename_plan(&t, &old, "a\nb/x\nc").unwrap_err().contains("bad name"));
+        assert!(rename_plan(&t, &old, "a\n\nc").unwrap_err().contains("bad name"));
+        assert!(rename_plan(&t, &old, "other\nb\nc").unwrap_err().contains("exists"));
+        assert!(rename_plan(&t, &old, "a\nb\nc\n\n").unwrap().is_empty());
+        // swap a<->b, rename c, trailing newline from the editor
+        let pairs = rename_plan(&t, &old, "b\na\nd\n").unwrap();
+        assert_eq!(pairs.len(), 3);
+        assert!(rename_apply(&t, &pairs).is_empty());
+        let read = |n: &str| fs::read_to_string(t.join(n)).unwrap();
+        assert_eq!((read("a"), read("b"), read("d"), read("other")), ("b".into(), "a".into(), "c".into(), "other".into()));
+        assert!(!t.join("c").exists());
+        let _ = fs::remove_dir_all(&t);
     }
 
     #[test]

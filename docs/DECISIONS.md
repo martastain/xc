@@ -131,3 +131,9 @@ Append-only log. Format: number, date, decision, why.
     functions, so `sh -c` never ran them). `z` uses `zoxide query` (no terminal needed), `zi` suspends the TUI
     for `zoxide query -i`. Every local cd via `App::go` spawns `zoxide add` in a thread (status() reaps it), so
     the ranking learns from xc too. No zoxide → message for z/zi, add silently skipped. No fd/fzf fallback.
+41. **Bulk rename (Ctrl-X r).** Oil-style: names one per line in a temp file, `$EDITOR`, line N = new name of
+    file N. `ops::rename_plan` refuses the whole edit (nothing renamed) on a changed line count, empty/`.`/`..`/
+    `/` names, duplicates, or a target that exists outside the set; then a Confirm lists the changes.
+    `ops::rename_apply` moves everything to `.xc-rename-<pid>-<i>` first and then to the final names, so swaps
+    and cycles work; it re-checks each target right before the rename (fs::rename would replace), and puts a
+    file back under its old name if it can't reach the new one. Local only; non-UTF-8/newline names refused.

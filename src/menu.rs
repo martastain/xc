@@ -50,6 +50,7 @@ const FILE: &[Item] = &[
     Item { label: "Hard link", key: "C-x l", cmd: Cmd::CtrlX('l') },
     Item { label: "Symlink", key: "C-x s", cmd: Cmd::CtrlX('s') },
     Item { label: "Relative symlink", key: "C-x v", cmd: Cmd::CtrlX('v') },
+    Item { label: "Bulk rename", key: "C-x r", cmd: Cmd::CtrlX('r') },
     key("Pack", "M-F5", KeyCode::F(5), A),
     key("Quit", "F10", KeyCode::F(10), N),
 ];

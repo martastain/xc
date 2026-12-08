@@ -43,7 +43,7 @@ Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
 Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
-Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink
+Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink  r bulk rename in $EDITOR
 cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)
 cd remote:path for rclone remotes (S3, R2, Drive, …)
 z words = zoxide jump   zi = pick with fzf";
@@ -575,7 +575,7 @@ impl App {
         }
         if std::mem::take(&mut self.ctrl_x) {
             if let KeyCode::Char(c) = k.code {
-                self.ctrl_x_cmd(c.to_ascii_lowercase());
+                self.ctrl_x_cmd(c.to_ascii_lowercase(), term);
             }
             return;
         }
@@ -836,7 +836,7 @@ impl App {
         }
         match menu::items(top)[sel].cmd {
             menu::Cmd::Key(code, mods) => self.key_normal(KeyEvent::new(code, mods), term),
-            menu::Cmd::CtrlX(c) => self.ctrl_x_cmd(c),
+            menu::Cmd::CtrlX(c) => self.ctrl_x_cmd(c, term),
             menu::Cmd::Sort => {
                 let cur = self.panel().sort;
                 self.mode = Mode::Sort { sel: ui::SORTS.iter().position(|(k, _)| *k == cur).unwrap_or(0) };
@@ -1017,8 +1017,9 @@ impl App {
     }
 
     /// mc's Ctrl-X prefix: c chmod, o chown, l hard link, s symlink, v relative symlink.
-    fn ctrl_x_cmd(&mut self, c: char) {
+    fn ctrl_x_cmd(&mut self, c: char, term: &mut DefaultTerminal) {
         match c {
+            'r' => self.bulk_rename(term),
             'c' => self.open_chmod(),
             'o' => self.open_chown(),
             'l' => self.open_link(LinkKind::Hard),
@@ -1026,6 +1027,51 @@ impl App {
             'v' => self.open_link(LinkKind::RelSym),
             _ => {}
         }
+    }
+
+    /// Oil-style rename: tagged files (else the whole dir) as lines in $EDITOR; saved lines = new names.
+    fn bulk_rename(&mut self, term: &mut DefaultTerminal) {
+        let p = &self.panels[self.active];
+        let Loc::Local(dir) = p.loc.clone() else {
+            return self.mode = Mode::Message("bulk rename works on local dirs only".into());
+        };
+        let ents: Vec<_> = p.entries.iter().filter(|e| !e.is_up() && (p.tagged.is_empty() || p.tagged.contains(&e.os))).collect();
+        // shortcut: names that aren't UTF-8 or contain a newline can't round-trip through a text file; refused
+        if ents.iter().any(|e| e.os.to_str().is_none_or(|n| n.contains('\n'))) {
+            return self.mode = Mode::Message("some names aren't plain text (non-UTF-8 or newline): rename them one by one".into());
+        }
+        let old: Vec<String> = ents.iter().map(|e| e.name.clone()).collect();
+        if old.is_empty() {
+            return;
+        }
+        let file = env::temp_dir().join(format!("xc-rename-{}.txt", std::process::id()));
+        if let Err(e) = fs::write(&file, old.join("\n") + "\n") {
+            return self.mode = Mode::Message(format!("{}: {e}", file.display()));
+        }
+        shell::suspend(term, || shell::open_with("EDITOR", "vi", &file, &dir));
+        let edited = fs::read_to_string(&file);
+        let _ = fs::remove_file(&file);
+        let pairs = match edited.map_err(|e| e.to_string()).and_then(|t| ops::rename_plan(&dir, &old, &t)) {
+            Ok(p) if p.is_empty() => return,
+            Ok(p) => p,
+            Err(e) => return self.mode = Mode::Message(format!("Nothing renamed: {e}")),
+        };
+        let mut msg = format!("Rename {} file(s)?\n", pairs.len());
+        for (o, n) in pairs.iter().take(12) {
+            msg += &format!("\n{o} → {n}");
+        }
+        if pairs.len() > 12 {
+            msg += &format!("\n… and {} more", pairs.len() - 12);
+        }
+        let go = move |app: &mut App| {
+            let errs = ops::rename_apply(&dir, &pairs);
+            app.panel().tagged.clear();
+            app.reload_all();
+            if !errs.is_empty() {
+                app.mode = Mode::Message(errs.join("\n"));
+            }
+        };
+        self.mode = Mode::Confirm { yes: true, msg, act: Act::Then(Box::new(go)) };
     }
 
     /// Targets (tagged, else current) and the entry the dialog starts from; None after showing why.
