@@ -137,7 +137,7 @@ fn hex(buf: &[u8], h: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn bat_available() -> bool {
+pub fn bat_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| Command::new("bat").arg("--version").output().is_ok_and(|o| o.status.success()))
 }
