@@ -747,7 +747,7 @@ impl App {
                     return self.open(term);
                 }
                 // -c: paint from the top, else less bottom-aligns short files
-                let pager = if preview::bat_available() { "bat --paging=always --pager='less -Rc'" } else { "less -c" };
+                let pager = if preview::bat_available() { "bat --style=plain --paging=always --pager='less -Rc'" } else { "less -c" };
                 let (var, fb) = if n == 3 { ("PAGER", pager) } else { ("EDITOR", "vi") };
                 let (file, dir) = (p.loc.child(&e.os), p.loc.shell_dir());
                 match &p.loc {
