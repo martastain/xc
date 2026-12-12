@@ -60,16 +60,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_dialog(f, app);
 }
 
+/// Tab focuses it (lavender title, like an active panel); keys then scroll it.
 fn draw_quick_view(f: &mut Frame, area: Rect, app: &mut App) {
+    let focus = app.qv_focus;
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal().overlay))
-        .title(Span::styled(" Quick view ", Style::new().fg(pal().subtext)));
+        .border_style(Style::new().fg(if focus { pal().lavender } else { pal().overlay }))
+        .title(Span::styled(
+            " Quick view ",
+            if focus { Style::new().fg(pal().crust).bg(pal().lavender) } else { Style::new().fg(pal().subtext) },
+        ));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let lines = crate::preview::lines(app, inner.height as usize);
-    f.render_widget(Paragraph::new(lines), inner);
+    app.qv_area = area;
+    let h = inner.height as usize;
+    let len = crate::preview::lines(app).len(); // a new file resets qv_scroll
+    app.qv_scroll = app.qv_scroll.min(len.saturating_sub(h));
+    let lines = app.preview.as_ref().map_or(&[][..], |(_, l)| &l[app.qv_scroll..]);
+    f.render_widget(Paragraph::new(lines.iter().take(h).cloned().collect::<Vec<_>>()), inner);
 }
 
 fn draw_jobs(f: &mut Frame, area: Rect, app: &App) {

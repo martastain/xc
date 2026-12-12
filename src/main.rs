@@ -43,7 +43,7 @@ Ctrl-O shell (panel follows its cwd)   Ctrl-R reload   Ctrl-U swap panels
 Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
-Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
+Ctrl-Q quick view (Tab = scroll it)   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
 F2 user menu (built-ins + [[menu]] in ~/.config/xc/config.toml; %f %d %s %t, uppercase = other panel)
 Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink  r bulk rename in $EDITOR
 cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)
@@ -97,13 +97,16 @@ pub struct App {
     pub jobs: Jobs,
     pub quick_view: bool,
     pub preview: Option<(String, Vec<Line<'static>>)>, // (cache key, lines)
+    pub qv_focus: bool,  // Tab moved the keys to the quick view: they scroll it
+    pub qv_scroll: usize,
+    pub qv_area: ratatui::layout::Rect,
     pub pending_enter: Option<(usize, PathBuf)>,        // panel waiting for an archive index
     pub indexes: HashMap<PathBuf, Arc<Index>>,
     indexing: HashSet<PathBuf>,
     ix_tx: mpsc::Sender<(PathBuf, std::io::Result<Index>)>,
     ix_rx: mpsc::Receiver<(PathBuf, std::io::Result<Index>)>,
-    pub bat_tx: mpsc::Sender<(String, usize, Vec<Line<'static>>)>,
-    bat_rx: mpsc::Receiver<(String, usize, Vec<Line<'static>>)>,
+    pub bat_tx: mpsc::Sender<(String, std::ops::Range<usize>, Vec<Line<'static>>)>,
+    bat_rx: mpsc::Receiver<(String, std::ops::Range<usize>, Vec<Line<'static>>)>,
     hosts: HashMap<String, Arc<Host>>,
     load_tx: mpsc::Sender<Load>,
     load_rx: mpsc::Receiver<Load>,
@@ -136,6 +139,9 @@ fn main() -> std::io::Result<()> {
         jobs: Jobs::new(),
         quick_view: false,
         preview: None,
+        qv_focus: false,
+        qv_scroll: 0,
+        qv_area: Default::default(),
         pending_enter: None,
         indexes: HashMap::new(),
         indexing: HashSet::new(),
@@ -422,10 +428,9 @@ impl App {
             }
         }
         // bat finished: swap highlighted lines in if the quick view still shows that file
-        while let Ok((key, skip, lines)) = self.bat_rx.try_recv() {
+        while let Ok((key, range, lines)) = self.bat_rx.try_recv() {
             if let Some((_, l)) = self.preview.as_mut().filter(|(k, _)| *k == key) {
-                l.truncate(skip);
-                l.extend(lines);
+                l.splice(range, lines);
             }
         }
         if matches!(self.mode, Mode::Normal) && !self.notices.is_empty() {
@@ -637,6 +642,29 @@ impl App {
             return;
         }
 
+        if self.quick_view && self.qv_focus {
+            let h = self.qv_area.height.saturating_sub(2) as usize;
+            let less = !ctrl && !alt && self.cmd.text.is_empty(); // Space/b page like less, unless typing a command
+            let s = &mut self.qv_scroll; // the drawing clamps it to the end
+            match k.code {
+                KeyCode::Up => *s = s.saturating_sub(1),
+                KeyCode::Down => *s += 1,
+                KeyCode::PageUp => *s = s.saturating_sub(h.saturating_sub(1)),
+                KeyCode::Char('b') if less => *s = s.saturating_sub(h.saturating_sub(1)),
+                KeyCode::PageDown => *s += h.saturating_sub(1),
+                KeyCode::Char(' ') if less => *s += h.saturating_sub(1),
+                KeyCode::Home => *s = 0,
+                KeyCode::End => *s = usize::MAX,
+                KeyCode::Tab => self.qv_focus = false,
+                _ => return self.key_on_panel(k, term),
+            }
+            return;
+        }
+        self.key_on_panel(k, term)
+    }
+
+    fn key_on_panel(&mut self, k: KeyEvent, term: &mut DefaultTerminal) {
+        let (ctrl, alt) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT));
         let h = self.panel().height as isize;
         match k.code {
             KeyCode::F(5) if alt => self.start_pack(),
@@ -646,6 +674,7 @@ impl App {
             }
             KeyCode::F(n) if !ctrl && !alt => self.fkey(n, term),
             KeyCode::Char(c @ '0'..='9') if alt => self.fkey(fnum(c), term),
+            KeyCode::Tab if self.quick_view => self.qv_focus = true,
             KeyCode::Tab => self.active ^= 1,
             KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.panel().toggle_tag(-1),
             KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.panel().toggle_tag(1),
@@ -691,7 +720,7 @@ impl App {
                 self.reload_all();
             }
             KeyCode::Char('k') if alt => self.show_keybar = !self.show_keybar,
-            KeyCode::Char('q') if ctrl => self.quick_view = !self.quick_view,
+            KeyCode::Char('q') if ctrl => (self.quick_view, self.qv_focus) = (!self.quick_view, false),
             KeyCode::Char('j') if alt => match self.jobs.list.len() {
                 0 => self.mode = Mode::Message("no background jobs".into()),
                 _ => self.mode = Mode::Jobs { sel: 0 },
@@ -963,7 +992,19 @@ impl App {
             self.drag_tag = None;
         }
         let pos = ratatui::layout::Position::new(m.column, m.row);
+        if self.quick_view && self.qv_area.contains(pos) {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.qv_scroll += 3,
+                MouseEventKind::ScrollUp => self.qv_scroll = self.qv_scroll.saturating_sub(3),
+                MouseEventKind::Down(_) => self.qv_focus = true,
+                _ => {}
+            }
+            return;
+        }
         let Some(i) = (0..2).find(|&i| self.panels[i].area.contains(pos)) else { return };
+        if let MouseEventKind::Down(_) = m.kind {
+            self.qv_focus = false;
+        }
         let p = &mut self.panels[i];
         let l = p.list_area;
         if !l.contains(pos) {
