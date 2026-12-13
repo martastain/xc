@@ -40,6 +40,7 @@ Ins / Ctrl-T / Shift-Up/Down select   + select glob   - unselect glob   * invert
 Ctrl-S / Alt-S quick search (again = next)
 Ctrl-F3 name  Ctrl-F4 ext  Ctrl-F5 time  Ctrl-F6 size (again = reverse)
 Ctrl-O shell (panel follows its cwd)   Ctrl-R reload   Ctrl-U swap panels
+Alt-I other panel = this dir
 Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
@@ -718,6 +719,11 @@ impl App {
                     }
                 }
                 self.reload_all();
+            }
+            KeyCode::Char('i') if alt => {
+                let p = &self.panels[self.active];
+                let sel = p.current().map(|e| e.os.clone());
+                self.go(self.active ^ 1, p.loc.clone(), sel);
             }
             KeyCode::Char('k') if alt => self.show_keybar = !self.show_keybar,
             KeyCode::Char('q') if ctrl => (self.quick_view, self.qv_focus) = (!self.quick_view, false),
