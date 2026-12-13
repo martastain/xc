@@ -3,7 +3,12 @@
 Two-panel TUI file manager for Linux: Midnight Commander keys, plus SFTP and rclone remotes, archive browsing,
 zoxide jumps (`z`/`zi`) and bulk rename in `$EDITOR`.
 
-**Install:** `curl -fsSL https://raw.githubusercontent.com/martastain/xc/main/install.sh | sh`
+**Install:** 
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/martastain/xc/main/install.sh | sh
+```
+
 (latest release into `~/.local/bin`; rerun to update), grab the binary from
 [Releases](https://github.com/martastain/xc/releases), or `cargo install --git https://github.com/martastain/xc`.
 
