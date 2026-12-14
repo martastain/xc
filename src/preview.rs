@@ -1,48 +1,52 @@
 //! Quick view (Ctrl-Q): what's under the active panel's cursor, drawn in place of the other panel.
 use crate::archive;
 use crate::panel::{Entry, Loc};
-use crate::ui::{human, perms, BLUE, OVERLAY, SUBTEXT, TEAL, TEXT};
+use crate::config::pal;
+use crate::ui::{human, perms};
 use crate::App;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
+// shortcut: quick view reads (and scrolls) only this much, F3 views all; raise it if that bites.
 const MAX_READ: u64 = 64 * 1024;
 
-/// Lines for the quick view, cached until the target, its mtime/size or the height changes.
-pub fn lines(app: &mut App, h: usize) -> Vec<Line<'static>> {
+/// Lines for the quick view (all of them; the caller scrolls), cached until the target or its
+/// mtime/size changes. A new target scrolls back to the top.
+pub fn lines(app: &mut App) -> &[Line<'static>] {
     let p = &app.panels[app.active];
-    let Some(e) = p.current() else { return Vec::new() };
-    let key = format!("{}|{:?}|{}|{:?}|{h}|{}", p.loc.title(), e.os, e.size, e.mtime, app.indexes.len());
-    if let Some((k, l)) = &app.preview
-        && *k == key
-    {
-        return l.clone();
+    let Some(e) = p.current() else {
+        app.preview = None;
+        return &[];
+    };
+    let key = format!("{}|{:?}|{}|{:?}|{}", p.loc.title(), e.os, e.size, e.mtime, app.indexes.len());
+    if app.preview.as_ref().is_none_or(|(k, _)| *k != key) {
+        let l = build(app, &key);
+        app.preview = Some((key, l));
+        app.qv_scroll = 0;
     }
-    let l = build(app, h, &key);
-    app.preview = Some((key, l.clone()));
-    l
+    &app.preview.as_ref().expect("just set").1
 }
 
-fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
+fn build(app: &mut App, key: &str) -> Vec<Line<'static>> {
     let tx = app.bat_tx.clone();
     let p = &app.panels[app.active];
     let e = p.current().expect("checked by caller");
     let mut out = vec![header(e), Line::default()];
-    let h = h.saturating_sub(2);
     match p.loc.clone() {
         Loc::Archive(ix, inner) => {
             let path = if e.is_up() { inner.parent().unwrap_or(Path::new("")).to_path_buf() } else { inner.join(&e.os) };
             if e.is_dir {
-                out.extend(listing(&ix.list(&path), h));
+                out.extend(listing(&ix.list(&path)));
             } else if let Some(a) = ix.find(&path) {
                 if let Some(t) = &a.link {
-                    out.push(Line::styled(format!("symlink -> {}", t.display()), Style::new().fg(TEAL)));
+                    out.push(Line::styled(format!("symlink -> {}", t.display()), Style::new().fg(pal().teal)));
                 }
                 out.push(dim("inside an archive: F3 to view, F5 to extract"));
             }
@@ -52,7 +56,7 @@ fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
             let path = if e.is_up() { dir.parent().unwrap_or(&dir).to_path_buf() } else { dir.join(&e.os) };
             if e.is_dir {
                 match crate::panel::Panel::peek(&path) {
-                    Ok(v) => out.extend(listing(&v, h)),
+                    Ok(v) => out.extend(listing(&v)),
                     Err(err) => out.push(dim(&err.to_string())),
                 }
             } else if archive::detect(&e.name).is_some() {
@@ -61,18 +65,22 @@ fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
                         let files = ix.entries.iter().filter(|e| !e.is_dir).count();
                         out.push(Line::styled(
                             format!("{} files, {} unpacked", files, human(ix.entries.iter().map(|e| e.size).sum())),
-                            Style::new().fg(SUBTEXT),
+                            Style::new().fg(pal().subtext),
                         ));
                         out.push(Line::default());
-                        out.extend(listing(&ix.list(Path::new("")), h.saturating_sub(2)));
+                        out.extend(listing(&ix.list(Path::new(""))));
                     }
                     None => out.push(dim("reading archive…")),
                 }
             } else {
-                let skip = out.len(); // header lines stay; bat replaces what follows
-                out.extend(file(&path, h));
+                let skip = out.len(); // header lines stay; bat replaces the text lines
+                out.extend(file(&path));
+                let end = out.len();
                 if bat_available() && !out.last().is_some_and(is_hex) {
-                    bat(path, h, skip, key.to_string(), tx);
+                    bat(path, skip..end, key.to_string(), tx);
+                }
+                if e.size > MAX_READ {
+                    out.push(dim(&format!("… only the first {} shown: F3 to view all", human(MAX_READ))));
                 }
             }
         }
@@ -83,79 +91,78 @@ fn build(app: &mut App, h: usize, key: &str) -> Vec<Line<'static>> {
 fn header(e: &Entry) -> Line<'static> {
     let t: chrono::DateTime<chrono::Local> = e.mtime.into();
     let size = if e.is_dir { String::new() } else { format!("{}  ", human(e.size)) };
-    Line::styled(format!("{}  {size}{}", perms(e.mode, e.is_dir), t.format("%Y-%m-%d %H:%M")), Style::new().fg(SUBTEXT))
+    Line::styled(format!("{}  {size}{}", perms(e.mode, e.is_dir), t.format("%Y-%m-%d %H:%M")), Style::new().fg(pal().subtext))
 }
 
 fn dim(s: &str) -> Line<'static> {
-    Line::styled(s.to_string(), Style::new().fg(OVERLAY))
+    Line::styled(s.to_string(), Style::new().fg(pal().overlay))
 }
 
-fn listing(entries: &[Entry], h: usize) -> Vec<Line<'static>> {
+fn listing(entries: &[Entry]) -> Vec<Line<'static>> {
     let mut v: Vec<&Entry> = entries.iter().filter(|e| !e.is_up()).collect();
     v.sort_by_key(|e| (!e.is_dir, e.name.to_lowercase()));
     let mut out = vec![dim(&format!("{} items", v.len()))];
-    for e in v.iter().take(h.saturating_sub(1)) {
+    for e in v {
         out.push(if e.is_dir {
-            Line::styled(format!("/{}", e.name), Style::new().fg(BLUE))
+            Line::styled(format!("/{}", e.name), Style::new().fg(pal().blue))
         } else {
-            Line::styled(format!(" {:<40} {:>7}", e.name, human(e.size)), Style::new().fg(TEXT))
+            Line::styled(format!(" {:<40} {:>7}", e.name, human(e.size)), Style::new().fg(pal().text))
         });
     }
     out
 }
 
 /// Plain text right away; bat's colored version replaces it when ready (see `bat`).
-fn file(path: &Path, h: usize) -> Vec<Line<'static>> {
+fn file(path: &Path) -> Vec<Line<'static>> {
     let mut buf = Vec::new();
     if let Err(e) = File::open(path).and_then(|f| f.take(MAX_READ).read_to_end(&mut buf)) {
         return vec![dim(&e.to_string())];
     }
     if buf.iter().take(8192).any(|&b| b == 0) {
-        return hex(&buf, h);
+        return hex(&buf);
     }
-    String::from_utf8_lossy(&buf).lines().take(h).map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(TEXT))).collect()
+    String::from_utf8_lossy(&buf).lines().map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(pal().text))).collect()
 }
 
 fn is_hex(l: &Line) -> bool {
     l.spans.first().is_some_and(|s| s.content.starts_with("0000"))
 }
 
-fn hex(buf: &[u8], h: usize) -> Vec<Line<'static>> {
+fn hex(buf: &[u8]) -> Vec<Line<'static>> {
     buf.chunks(16)
-        .take(h)
         .enumerate()
         .map(|(i, c)| {
             let hexs: String = c.iter().map(|b| format!("{b:02x} ")).collect();
             let ascii: String = c.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect();
             Line::from(vec![
-                Span::styled(format!("{:08x}  ", i * 16), Style::new().fg(OVERLAY)),
-                Span::styled(format!("{hexs:<48} "), Style::new().fg(TEXT)),
-                Span::styled(ascii, Style::new().fg(SUBTEXT)),
+                Span::styled(format!("{:08x}  ", i * 16), Style::new().fg(pal().overlay)),
+                Span::styled(format!("{hexs:<48} "), Style::new().fg(pal().text)),
+                Span::styled(ascii, Style::new().fg(pal().subtext)),
             ])
         })
         .collect()
 }
 
-fn bat_available() -> bool {
+pub fn bat_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| Command::new("bat").arg("--version").output().is_ok_and(|o| o.status.success()))
 }
 
 /// Highlight with the user's own bat (their theme and config) on a thread. The result goes
 /// back with the cache key; the main loop swaps it in if the cursor is still on that file.
-/// `skip` = header lines already in the preview, kept as they are.
-fn bat(path: std::path::PathBuf, h: usize, skip: usize, key: String, tx: Sender<(String, usize, Vec<Line<'static>>)>) {
+/// `range` = the plain text lines in the preview that bat's output replaces.
+fn bat(path: std::path::PathBuf, range: Range<usize>, key: String, tx: Sender<(String, Range<usize>, Vec<Line<'static>>)>) {
     std::thread::spawn(move || {
         let out = Command::new("bat")
             .args(["--color=always", "--paging=never", "--style=plain", "--wrap=never", "--tabs=4"])
-            .arg(format!("--line-range=:{}", h.max(1)))
+            .arg(format!("--line-range=:{}", range.len().max(1)))
             .arg(&path)
             .env("COLORTERM", "truecolor")
             .output();
         if let Ok(o) = out
             && o.status.success()
         {
-            let _ = tx.send((key, skip, ansi_lines(&String::from_utf8_lossy(&o.stdout))));
+            let _ = tx.send((key, range, ansi_lines(&String::from_utf8_lossy(&o.stdout))));
         }
     });
 }
@@ -230,7 +237,7 @@ mod tests {
 
     #[test]
     fn hex_dump_layout() {
-        let l = hex(&[0, 1, b'A', 0xff], 10);
+        let l = hex(&[0, 1, b'A', 0xff]);
         assert_eq!(l.len(), 1);
         let s: String = l[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(s.starts_with("00000000  00 01 41 ff"), "{s}");
@@ -255,7 +262,7 @@ mod tests {
     fn binary_detected() {
         let t = crate::ops::tmp("pv");
         std::fs::write(t.join("b"), [0u8, 1, 2]).unwrap();
-        let l = file(&t.join("b"), 5);
+        let l = file(&t.join("b"));
         let s: String = l[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(s.starts_with("00000000"));
         std::fs::remove_dir_all(&t).unwrap();

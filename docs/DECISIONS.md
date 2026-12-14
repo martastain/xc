@@ -121,3 +121,39 @@ Append-only log. Format: number, date, decision, why.
     Mouse via `Hit::Item(i, skip)`. Drawing reuses the dialog field/button helpers (`draw_field`,
     `draw_buttons`). Ctrl-X is a prefix like mc (c/o/l/s/v, with or without Ctrl on the second key); the same
     commands sit in the F9 File menu as `Cmd::CtrlX`. Ops on the UI thread for now: they're single syscalls.
+38. **Persisted UI state.** Per-panel show-hidden and the key bar toggle live in `$XDG_STATE_HOME/xc/state`
+    (default `~/.local/state/xc/state`), plain `key=value` lines, read at startup, written on quit. State, not
+    config: XDG says toggles the user flips go under state. Unknown keys are ignored and write errors are
+    ignored on purpose (a forgotten toggle isn't worth an error on exit). A crash loses that session's toggles.
+39. **Show-hidden is global.** Alt-. now flips both panels (mc's option is global too), so the state file keeps
+    one `hidden=` value instead of left/right (amends 38).
+40. **Fuzzy jump = zoxide, optional.** `z`/`zi` are intercepted on the command line like `cd` (they're shell
+    functions, so `sh -c` never ran them). `z` uses `zoxide query` (no terminal needed), `zi` suspends the TUI
+    for `zoxide query -i`. Every local cd via `App::go` spawns `zoxide add` in a thread (status() reaps it), so
+    the ranking learns from xc too. No zoxide → message for z/zi, add silently skipped. No fd/fzf fallback.
+41. **Bulk rename (Ctrl-X r).** Oil-style: names one per line in a temp file, `$EDITOR`, line N = new name of
+    file N. `ops::rename_plan` refuses the whole edit (nothing renamed) on a changed line count, empty/`.`/`..`/
+    `/` names, duplicates, or a target that exists outside the set; then a Confirm lists the changes.
+    `ops::rename_apply` moves everything to `.xc-rename-<pid>-<i>` first and then to the final names, so swaps
+    and cycles work; it re-checks each target right before the rename (fs::rename would replace), and puts a
+    file back under its old name if it can't reach the new one. Local only; non-UTF-8/newline names refused.
+42. **No hotlist.** zoxide (`z`/`zi`, fed by every local cd) covers jumping to frequent dirs, so mc's Ctrl-\
+    hotlist is dropped. Gap: zoxide only knows local paths; remote panels are reached with `cd host:path`
+    (command history, Alt-P) or F9 → SFTP link.
+43. **Config = TOML, `toml` crate without serde derive.** `$XDG_CONFIG_HOME/xc/config.toml`, parsed into a
+    `toml::Table` and read by hand (`config.rs`), so no derive macros and clear per-key error messages. Problems
+    become startup notices; the rest of the file applies. `[colors]` overrides the 14 palette entries; the
+    palette moved from `ui.rs` consts to `config::pal()` (a `OnceLock`, set once at startup). Colors parse via
+    ratatui's `Color: FromStr`. Config (what the user writes) stays apart from state (`$XDG_STATE_HOME`, #38).
+44. **User menu (F2) from config.toml.** Items = built-ins (`Run::Pack` reuses the Alt-F5 dialog; diff, du as
+    shell commands) followed by `[[menu]]` entries (key, label, cmd), so it's useful with no config and the
+    user only adds. mc's macro letters (%f %d %s %t, uppercase = other panel) with every value shell-quoted;
+    `%s` is how commands act on the selection. Commands go through the same path as the command line
+    (`exec_line`: cd/z built-ins, local shell, ssh on remote panels) but skip history. No `%{prompt}`,
+    conditions or per-dir menus yet: add when a real item needs them.
+45. **Branches, versions, releases (as nebula).** `develop` is the default branch; `main` = released code.
+    Version lives in Cargo.toml (`xc --version` prints it). The manual *Release* workflow fast-forwards main to
+    develop (refuses if the tag exists or main diverged), and the push to main tests, builds a glibc
+    x86_64-linux binary and publishes release `v<version>` with generated notes. Unlike nebula it then bumps
+    the patch version on develop (only if develop still has the released version), so the next release
+    needs no manual step; bump minor/major by hand. `check.yml` runs clippy (-D warnings) + tests on develop/PRs.

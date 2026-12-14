@@ -1,7 +1,9 @@
 [package]
 name = "xc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
+description = "Two-panel TUI file manager: Midnight Commander keys, SFTP, archives"
+repository = "https://github.com/martastain/xc"
 
 [dependencies]
 bzip2 = "0.6.1"
@@ -11,6 +13,7 @@ libc = "0.2.191"
 notify = "9.0.0"
 ratatui = "0.30.2"
 tar = "0.4.46"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "std", "serde"] }
 xz2 = "0.1.7"
 zip = { version = "9.9.0", features = ["chrono"] }
 zstd = "0.14.5"

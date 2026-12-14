@@ -35,22 +35,27 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - Mouse in dialogs/F9 menu: buttons, list rows, menu titles/items, cursor in fields; click outside closes.
 - `cd name:path` on an rclone remote (S3 etc.) = remote panel via `rclone serve sftp --stdio`; also in F9 → SFTP / rclone link.
 - F9 pull-down menu (mc layout); Left/Right → SFTP link… picks a host from ~/.ssh/config.
-- Ctrl-Q quick view (replaces the other panel). Alt-J jobs list (Del cancels). Alt-K key bar.
+- Ctrl-Q quick view (replaces the other panel; Tab focuses it, arrows/PgUp/PgDn/Home/End/Space/b scroll it, mouse wheel too). Alt-J jobs list (Del cancels). Alt-K key bar.
+- Alt-. hidden files (both panels, like mc) and Alt-K key bar are remembered across restarts (`$XDG_STATE_HOME/xc/state`).
 - SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.
+- `z words` / `zi` on the command line: zoxide jump / fzf pick; xc feeds every local cd to `zoxide add`.
+- F2 user menu: built-ins (pack, diff, du) + `[[menu]]` from config.toml; mc macros %f %d %s %t (uppercase = other panel).
+- Ctrl-X r: bulk rename in $EDITOR (tagged files, else the whole dir; one name per line).
 
 ## Milestones
-1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, +, -, *),
+1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, Shift-Up/Down, +, -, *),
    F3 view, F4 edit, F5 copy, F6 move, F7 mkdir, F8 delete, F10 quit, command line,
    Ctrl-O, sort keys, Esc+digit, Catppuccin, `notify` auto-refresh. Local fs only; all fs access lives in ops.rs + panel.rs, to become the Vfs trait in M2.
 2. ✅ **Async + archives** — task manager with progress, quick view (Ctrl-Q: text w/ syntax
    highlight, dir tree, archive listing, metadata), archive backend, pack (Alt-F5).
 3. ✅ **SFTP** — own SFTP v3 client over system ssh (config, agent, ProxyJump, ControlMaster); rclone remotes too.
-4. **Attributes & links** (mc Ctrl-X): chmod (C-x c), chown (C-x o), hard link (C-x l), symlink (C-x s),
+4. ✅ **Attributes & links** (mc Ctrl-X): chmod (C-x c), chown (C-x o), hard link (C-x l), symlink (C-x s),
    relative symlink (C-x v). Spec: docs/M4.md.
-5. **Extras** — oil-style bulk rename in $EDITOR, fuzzy jump (zoxide/fd), hotlist (Ctrl-\),
-   dir compare, TOML config for keys/colors, user menu (F2).
+5. **Extras** — oil-style bulk rename in $EDITOR, `z`/`zi` jump via zoxide,
+   dir compare, TOML config (`~/.config/xc/config.toml`: colors ✅, keys later), user menu (F2) ✅. Spec: docs/M5.md.
 
 ## Not doing (for now)
+- Hotlist (mc Ctrl-\): `z`/`zi` via zoxide covers it.
 - Image previews.
 - Writing into archives (pack/extract only).
 - mc's persistent live subshell.

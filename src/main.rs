@@ -1,4 +1,5 @@
 mod archive;
+mod config;
 mod form;
 mod input;
 mod jobs;
@@ -35,17 +36,19 @@ F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
 F7 mkdir     F8 delete   F9 menu     F10 quit    Esc+digit = F-key
 Tab other panel   Enter open/run/xdg-open   Ctrl-PgUp parent dir
 Mouse: double-click = Enter, right-drag = mark, header = sort, Shift+drag = copy text
-Ins / Ctrl-T select   + select glob   - unselect glob   * invert
+Ins / Ctrl-T / Shift-Up/Down select   + select glob   - unselect glob   * invert
 Ctrl-S / Alt-S quick search (again = next)
 Ctrl-F3 name  Ctrl-F4 ext  Ctrl-F5 time  Ctrl-F6 size (again = reverse)
 Ctrl-O shell (panel follows its cwd)   Ctrl-R reload   Ctrl-U swap panels
 Alt-Enter put name   Alt-A put path   Alt-Shift-A other path
 Alt-P / Alt-N command history   Ctrl-W delete word   Alt-. hidden files
 Alt-K toggle key bar           Esc+key = Alt+key
-Ctrl-Q quick view   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
-Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink
+Ctrl-Q quick view (Tab = scroll it)   Alt-F5 pack   Alt-J jobs   Enter on zip/tar = browse
+F2 user menu (built-ins + [[menu]] in ~/.config/xc/config.toml; %f %d %s %t, uppercase = other panel)
+Ctrl-X c chmod  o chown  l hard link  s symlink  v relative symlink  r bulk rename in $EDITOR
 cd host:path / cd sftp://user@host:port/path = remote panel (bare cd = back home)
-cd remote:path for rclone remotes (S3, R2, Drive, …)";
+cd remote:path for rclone remotes (S3, R2, Drive, …)
+z words = zoxide jump   zi = pick with fzf";
 
 pub enum Act {
     Copy(Vec<PathBuf>),
@@ -68,6 +71,7 @@ pub enum Mode {
     Jobs { sel: usize },
     Menu { top: usize, sel: usize },
     Hosts { sel: usize, hosts: Vec<String> }, // index 0 = "Other…"
+    UserMenu { sel: usize },                  // F2, items in config::get().menu
 }
 
 /// What a click on a dialog/menu region does (first matching rect wins).
@@ -93,13 +97,16 @@ pub struct App {
     pub jobs: Jobs,
     pub quick_view: bool,
     pub preview: Option<(String, Vec<Line<'static>>)>, // (cache key, lines)
+    pub qv_focus: bool,  // Tab moved the keys to the quick view: they scroll it
+    pub qv_scroll: usize,
+    pub qv_area: ratatui::layout::Rect,
     pub pending_enter: Option<(usize, PathBuf)>,        // panel waiting for an archive index
     pub indexes: HashMap<PathBuf, Arc<Index>>,
     indexing: HashSet<PathBuf>,
     ix_tx: mpsc::Sender<(PathBuf, std::io::Result<Index>)>,
     ix_rx: mpsc::Receiver<(PathBuf, std::io::Result<Index>)>,
-    pub bat_tx: mpsc::Sender<(String, usize, Vec<Line<'static>>)>,
-    bat_rx: mpsc::Receiver<(String, usize, Vec<Line<'static>>)>,
+    pub bat_tx: mpsc::Sender<(String, std::ops::Range<usize>, Vec<Line<'static>>)>,
+    bat_rx: mpsc::Receiver<(String, std::ops::Range<usize>, Vec<Line<'static>>)>,
     hosts: HashMap<String, Arc<Host>>,
     load_tx: mpsc::Sender<Load>,
     load_rx: mpsc::Receiver<Load>,
@@ -115,6 +122,10 @@ pub struct App {
 }
 
 fn main() -> std::io::Result<()> {
+    if env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
+        println!("xc {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let cwd = env::current_dir().unwrap_or_else(|_| "/".into());
     let (ix_tx, ix_rx) = mpsc::channel();
     let (bat_tx, bat_rx) = mpsc::channel();
@@ -128,6 +139,9 @@ fn main() -> std::io::Result<()> {
         jobs: Jobs::new(),
         quick_view: false,
         preview: None,
+        qv_focus: false,
+        qv_scroll: 0,
+        qv_area: Default::default(),
         pending_enter: None,
         indexes: HashMap::new(),
         indexing: HashSet::new(),
@@ -148,6 +162,8 @@ fn main() -> std::io::Result<()> {
         hits: Vec::new(),
         quit: false,
     };
+    load_state(&mut app);
+    app.notices.extend(config::load());
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx).ok();
     let mut watched: Vec<PathBuf> = Vec::new();
@@ -191,7 +207,46 @@ fn main() -> std::io::Result<()> {
     }
     shell::mouse(false);
     ratatui::restore();
+    save_state(&app);
     Ok(())
+}
+
+/// Teach zoxide about dirs visited in xc; optional, so errors (not installed) are ignored.
+fn zoxide_add(dir: PathBuf) {
+    use std::process::{Command, Stdio};
+    std::thread::spawn(move || Command::new("zoxide").arg("add").arg("--").arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status());
+}
+
+/// UI toggles kept across restarts: $XDG_STATE_HOME/xc/state, key=value lines.
+fn state_path() -> PathBuf {
+    let base = env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env::var("HOME").unwrap_or_default()).join(".local/state"));
+    base.join("xc/state")
+}
+
+fn load_state(app: &mut App) {
+    let Ok(text) = fs::read_to_string(state_path()) else { return };
+    for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+        let on = v.trim() == "1";
+        match k.trim() {
+            "hidden" => app.panels.iter_mut().for_each(|p| p.show_hidden = on),
+            "keybar" => app.show_keybar = on,
+            _ => {}
+        }
+    }
+    for p in &mut app.panels {
+        if !p.show_hidden {
+            p.reload();
+        }
+    }
+}
+
+fn save_state(app: &App) {
+    let b = |x: bool| x as u8;
+    let text = format!("hidden={}\nkeybar={}\n", b(app.panels[0].show_hidden), b(app.show_keybar));
+    let path = state_path();
+    // best effort: failing to remember a toggle isn't worth an error on exit
+    let _ = path.parent().map(fs::create_dir_all);
+    let _ = fs::write(path, text);
 }
 
 impl App {
@@ -215,9 +270,16 @@ impl App {
     /// (the panel shows "loading…" and keeps its old listing until the result arrives).
     fn go(&mut self, i: usize, loc: Loc, select: Option<OsString>) {
         if !loc.is_remote() {
+            let zdir = match &loc {
+                Loc::Local(d) => Some(d.clone()),
+                _ => None,
+            };
             match self.panels[i].cd(loc) {
                 Err(e) => self.mode = Mode::Message(format!("cd: {e}")),
                 Ok(()) => {
+                    if let Some(d) = zdir {
+                        zoxide_add(d);
+                    }
                     if let Some(n) = select {
                         self.panels[i].select(&n);
                     }
@@ -366,10 +428,9 @@ impl App {
             }
         }
         // bat finished: swap highlighted lines in if the quick view still shows that file
-        while let Ok((key, skip, lines)) = self.bat_rx.try_recv() {
+        while let Ok((key, range, lines)) = self.bat_rx.try_recv() {
             if let Some((_, l)) = self.preview.as_mut().filter(|(k, _)| *k == key) {
-                l.truncate(skip);
-                l.extend(lines);
+                l.splice(range, lines);
             }
         }
         if matches!(self.mode, Mode::Normal) && !self.notices.is_empty() {
@@ -484,6 +545,25 @@ impl App {
                 }
                 self.mode = Mode::Hosts { sel, hosts };
             }
+            Mode::UserMenu { mut sel } => {
+                let items = &config::get().menu;
+                let n = items.len();
+                match k.code {
+                    KeyCode::Up => sel = (sel + n - 1) % n,
+                    KeyCode::Down => sel = (sel + 1) % n,
+                    KeyCode::PageUp | KeyCode::Home => sel = 0,
+                    KeyCode::PageDown | KeyCode::End => sel = n - 1,
+                    KeyCode::Esc | KeyCode::F(2) | KeyCode::F(10) => return,
+                    KeyCode::Enter => return self.run_user_item(sel, term),
+                    KeyCode::Char(c) => {
+                        if let Some(i) = items.iter().position(|it| it.key == Some(c)) {
+                            return self.run_user_item(i, term);
+                        }
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::UserMenu { sel };
+            }
             Mode::Sort { mut sel } => {
                 let pick = match k.code {
                     KeyCode::Up => {
@@ -527,7 +607,7 @@ impl App {
         }
         if std::mem::take(&mut self.ctrl_x) {
             if let KeyCode::Char(c) = k.code {
-                self.ctrl_x_cmd(c.to_ascii_lowercase());
+                self.ctrl_x_cmd(c.to_ascii_lowercase(), term);
             }
             return;
         }
@@ -562,6 +642,29 @@ impl App {
             return;
         }
 
+        if self.quick_view && self.qv_focus {
+            let h = self.qv_area.height.saturating_sub(2) as usize;
+            let less = !ctrl && !alt && self.cmd.text.is_empty(); // Space/b page like less, unless typing a command
+            let s = &mut self.qv_scroll; // the drawing clamps it to the end
+            match k.code {
+                KeyCode::Up => *s = s.saturating_sub(1),
+                KeyCode::Down => *s += 1,
+                KeyCode::PageUp => *s = s.saturating_sub(h.saturating_sub(1)),
+                KeyCode::Char('b') if less => *s = s.saturating_sub(h.saturating_sub(1)),
+                KeyCode::PageDown => *s += h.saturating_sub(1),
+                KeyCode::Char(' ') if less => *s += h.saturating_sub(1),
+                KeyCode::Home => *s = 0,
+                KeyCode::End => *s = usize::MAX,
+                KeyCode::Tab => self.qv_focus = false,
+                _ => return self.key_on_panel(k, term),
+            }
+            return;
+        }
+        self.key_on_panel(k, term)
+    }
+
+    fn key_on_panel(&mut self, k: KeyEvent, term: &mut DefaultTerminal) {
+        let (ctrl, alt) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT));
         let h = self.panel().height as isize;
         match k.code {
             KeyCode::F(5) if alt => self.start_pack(),
@@ -571,7 +674,10 @@ impl App {
             }
             KeyCode::F(n) if !ctrl && !alt => self.fkey(n, term),
             KeyCode::Char(c @ '0'..='9') if alt => self.fkey(fnum(c), term),
+            KeyCode::Tab if self.quick_view => self.qv_focus = true,
             KeyCode::Tab => self.active ^= 1,
+            KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.panel().toggle_tag(-1),
+            KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.panel().toggle_tag(1),
             KeyCode::Up => self.panel().move_by(-1),
             KeyCode::Down => self.panel().move_by(1),
             KeyCode::PageUp if ctrl => {
@@ -590,8 +696,8 @@ impl App {
             }
             KeyCode::Enter if !self.cmd.text.trim().is_empty() => self.run_command(term),
             KeyCode::Enter => self.open(term),
-            KeyCode::Insert => self.panel().toggle_tag(),
-            KeyCode::Char('t') if ctrl => self.panel().toggle_tag(),
+            KeyCode::Insert => self.panel().toggle_tag(1),
+            KeyCode::Char('t') if ctrl => self.panel().toggle_tag(1),
             KeyCode::Char('s') if ctrl || alt => self.panel().search = Some(String::new()),
             KeyCode::Char('r') if ctrl => self.reload_all(),
             KeyCode::Char('u') if ctrl => self.panels.swap(0, 1),
@@ -614,15 +720,18 @@ impl App {
                 self.reload_all();
             }
             KeyCode::Char('k') if alt => self.show_keybar = !self.show_keybar,
-            KeyCode::Char('q') if ctrl => self.quick_view = !self.quick_view,
+            KeyCode::Char('q') if ctrl => (self.quick_view, self.qv_focus) = (!self.quick_view, false),
             KeyCode::Char('j') if alt => match self.jobs.list.len() {
                 0 => self.mode = Mode::Message("no background jobs".into()),
                 _ => self.mode = Mode::Jobs { sel: 0 },
             },
             KeyCode::Char('.') if alt => {
-                let p = self.panel();
-                p.show_hidden = !p.show_hidden;
-                p.reload();
+                // global like mc's option, so one stored value covers both panels
+                let on = !self.panel().show_hidden;
+                for p in &mut self.panels {
+                    p.show_hidden = on;
+                    p.reload();
+                }
             }
             KeyCode::Char(c @ ('a' | 'A')) if alt => {
                 let i = if c == 'A' || k.modifiers.contains(KeyModifiers::SHIFT) { self.active ^ 1 } else { self.active };
@@ -659,13 +768,16 @@ impl App {
         let what = what(&targets);
         match n {
             1 => self.mode = Mode::Message(HELP.into()),
+            2 => self.mode = Mode::UserMenu { sel: 0 },
             3 | 4 => {
                 let p = &self.panels[self.active];
                 let Some(e) = p.current() else { return };
                 if e.is_dir {
                     return self.open(term);
                 }
-                let (var, fb) = if n == 3 { ("PAGER", "less") } else { ("EDITOR", "vi") };
+                // -c: paint from the top, else less bottom-aligns short files
+                let pager = if preview::bat_available() { "bat --style=plain --paging=always --pager='less -Rc'" } else { "less -c" };
+                let (var, fb) = if n == 3 { ("PAGER", pager) } else { ("EDITOR", "vi") };
                 let (file, dir) = (p.loc.child(&e.os), p.loc.shell_dir());
                 match &p.loc {
                     Loc::Local(_) => shell::suspend(term, || shell::open_with(var, fb, &file, &dir)),
@@ -785,7 +897,7 @@ impl App {
         }
         match menu::items(top)[sel].cmd {
             menu::Cmd::Key(code, mods) => self.key_normal(KeyEvent::new(code, mods), term),
-            menu::Cmd::CtrlX(c) => self.ctrl_x_cmd(c),
+            menu::Cmd::CtrlX(c) => self.ctrl_x_cmd(c, term),
             menu::Cmd::Sort => {
                 let cur = self.panel().sort;
                 self.mode = Mode::Sort { sel: ui::SORTS.iter().position(|(k, _)| *k == cur).unwrap_or(0) };
@@ -880,7 +992,19 @@ impl App {
             self.drag_tag = None;
         }
         let pos = ratatui::layout::Position::new(m.column, m.row);
+        if self.quick_view && self.qv_area.contains(pos) {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.qv_scroll += 3,
+                MouseEventKind::ScrollUp => self.qv_scroll = self.qv_scroll.saturating_sub(3),
+                MouseEventKind::Down(_) => self.qv_focus = true,
+                _ => {}
+            }
+            return;
+        }
         let Some(i) = (0..2).find(|&i| self.panels[i].area.contains(pos)) else { return };
+        if let MouseEventKind::Down(_) = m.kind {
+            self.qv_focus = false;
+        }
         let p = &mut self.panels[i];
         let l = p.list_area;
         if !l.contains(pos) {
@@ -957,7 +1081,7 @@ impl App {
             Some((_, Hit::Row(i))) => {
                 match &mut self.mode {
                     Mode::Jobs { sel } => return *sel = i,
-                    Mode::Hosts { sel, .. } | Mode::Sort { sel } | Mode::Menu { sel, .. } => *sel = i,
+                    Mode::Hosts { sel, .. } | Mode::Sort { sel } | Mode::Menu { sel, .. } | Mode::UserMenu { sel } => *sel = i,
                     _ => return,
                 }
                 press(self, KeyCode::Enter, term)
@@ -966,8 +1090,9 @@ impl App {
     }
 
     /// mc's Ctrl-X prefix: c chmod, o chown, l hard link, s symlink, v relative symlink.
-    fn ctrl_x_cmd(&mut self, c: char) {
+    fn ctrl_x_cmd(&mut self, c: char, term: &mut DefaultTerminal) {
         match c {
+            'r' => self.bulk_rename(term),
             'c' => self.open_chmod(),
             'o' => self.open_chown(),
             'l' => self.open_link(LinkKind::Hard),
@@ -975,6 +1100,51 @@ impl App {
             'v' => self.open_link(LinkKind::RelSym),
             _ => {}
         }
+    }
+
+    /// Oil-style rename: tagged files (else the whole dir) as lines in $EDITOR; saved lines = new names.
+    fn bulk_rename(&mut self, term: &mut DefaultTerminal) {
+        let p = &self.panels[self.active];
+        let Loc::Local(dir) = p.loc.clone() else {
+            return self.mode = Mode::Message("bulk rename works on local dirs only".into());
+        };
+        let ents: Vec<_> = p.entries.iter().filter(|e| !e.is_up() && (p.tagged.is_empty() || p.tagged.contains(&e.os))).collect();
+        // shortcut: names that aren't UTF-8 or contain a newline can't round-trip through a text file; refused
+        if ents.iter().any(|e| e.os.to_str().is_none_or(|n| n.contains('\n'))) {
+            return self.mode = Mode::Message("some names aren't plain text (non-UTF-8 or newline): rename them one by one".into());
+        }
+        let old: Vec<String> = ents.iter().map(|e| e.name.clone()).collect();
+        if old.is_empty() {
+            return;
+        }
+        let file = env::temp_dir().join(format!("xc-rename-{}.txt", std::process::id()));
+        if let Err(e) = fs::write(&file, old.join("\n") + "\n") {
+            return self.mode = Mode::Message(format!("{}: {e}", file.display()));
+        }
+        shell::suspend(term, || shell::open_with("EDITOR", "vi", &file, &dir));
+        let edited = fs::read_to_string(&file);
+        let _ = fs::remove_file(&file);
+        let pairs = match edited.map_err(|e| e.to_string()).and_then(|t| ops::rename_plan(&dir, &old, &t)) {
+            Ok(p) if p.is_empty() => return,
+            Ok(p) => p,
+            Err(e) => return self.mode = Mode::Message(format!("Nothing renamed: {e}")),
+        };
+        let mut msg = format!("Rename {} file(s)?\n", pairs.len());
+        for (o, n) in pairs.iter().take(12) {
+            msg += &format!("\n{o} → {n}");
+        }
+        if pairs.len() > 12 {
+            msg += &format!("\n… and {} more", pairs.len() - 12);
+        }
+        let go = move |app: &mut App| {
+            let errs = ops::rename_apply(&dir, &pairs);
+            app.panel().tagged.clear();
+            app.reload_all();
+            if !errs.is_empty() {
+                app.mode = Mode::Message(errs.join("\n"));
+            }
+        };
+        self.mode = Mode::Confirm { yes: true, msg, act: Act::Then(Box::new(go)) };
     }
 
     /// Targets (tagged, else current) and the entry the dialog starts from; None after showing why.
@@ -1106,7 +1276,50 @@ impl App {
             self.history.push(cmd.clone());
         }
         self.hist = self.history.len();
+        self.exec_line(term, cmd);
+    }
+
+    fn run_user_item(&mut self, i: usize, term: &mut DefaultTerminal) {
+        match &config::get().menu[i].run {
+            config::Run::Pack => self.start_pack(),
+            config::Run::Shell(_) if self.panel().loc.is_archive() => self.read_only(),
+            config::Run::Shell(cmd) => {
+                let side = |p: &Panel| menu::Side {
+                    dir: p.loc.shell_dir().display().to_string(),
+                    file: p.current().filter(|e| !e.is_up()).map(|e| e.name.clone()).unwrap_or_default(),
+                    // shortcut: non-UTF-8 names go in lossily; rename such files first
+                    tagged: p.entries.iter().filter(|e| p.tagged.contains(&e.os)).map(|e| e.name.clone()).collect(),
+                };
+                let line = menu::expand(cmd, &side(&self.panels[self.active]), &side(&self.panels[self.active ^ 1]), quote);
+                self.exec_line(term, line);
+            }
+        }
+    }
+
+    /// Run a command line in the active panel: cd/z built-ins, else the shell (over ssh on remote panels).
+    fn exec_line(&mut self, term: &mut DefaultTerminal, cmd: String) {
         let t = cmd.trim();
+        let mut words: Vec<&str> = t.split_whitespace().collect();
+        let z = if words.is_empty() { "" } else { words.remove(0) };
+        if z == "z" || z == "zi" {
+            if z == "z" && words.is_empty() {
+                return self.go(self.active, Loc::Local(PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into()))), None);
+            }
+            let mut c = std::process::Command::new("zoxide");
+            c.arg("query").args((z == "zi").then_some("-i")).arg("--").args(&words);
+            // zi: fzf draws on /dev/tty, the pick comes back on stdout
+            let out = if z == "zi" { shell::suspend(term, || c.stderr(std::process::Stdio::inherit()).output()) } else { c.output() };
+            return match out {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.mode = Mode::Message("zoxide not found".into()),
+                Err(e) => self.mode = Mode::Message(format!("{z}: {e}")),
+                Ok(o) if o.status.success() => {
+                    let d = String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string();
+                    self.go(self.active, Loc::Local(PathBuf::from(d)), None)
+                }
+                Ok(_) if z == "zi" => {} // Esc in the picker
+                Ok(_) => self.mode = Mode::Message(format!("z: no match for '{}'", words.join(" "))),
+            };
+        }
         if t == "cd" || t.starts_with("cd ") {
             let arg = t[2..].trim().trim_matches(|c| c == '\'' || c == '"');
             if let Some((dest, port, path)) = sftp::parse_remote(arg).filter(|_| !Path::new(arg).exists()) {
