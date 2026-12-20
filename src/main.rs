@@ -462,6 +462,21 @@ impl App {
         }
     }
 
+    /// Ctrl-Space (mc): measure tagged dirs, else the dir under the cursor.
+    // shortcut: walks synchronously (UI blocks on huge or remote trees), move to a job if that bites
+    fn measure_dirs(&mut self) {
+        let p = &self.panels[self.active];
+        let Some(ep) = p.loc.endpoint() else { return self.read_only() };
+        let picked: Vec<&panel::Entry> = if p.tagged.is_empty() { p.current().into_iter().collect() } else { p.entries.iter().filter(|e| p.tagged.contains(&e.os)).collect() };
+        let dirs: Vec<OsString> = picked.into_iter().filter(|e| e.is_dir && !e.is_up()).map(|e| e.os.clone()).collect();
+        let mut v = match ep.open() {
+            Ok(v) => v,
+            Err(e) => return self.mode = Mode::Message(e.to_string()),
+        };
+        let sizes: Vec<(OsString, u64)> = dirs.into_iter().map(|n| { let s = ops::tree_size(&mut v, &p.loc.child(&n)); (n, s) }).collect();
+        self.panel().dir_sizes.extend(sizes);
+    }
+
     fn read_only(&mut self) {
         self.mode = Mode::Message("archive is read-only (F5 copies files out of it)".into());
     }
@@ -699,6 +714,7 @@ impl App {
             KeyCode::Enter => self.open(term),
             KeyCode::Insert => self.panel().toggle_tag(1),
             KeyCode::Char('t') if ctrl => self.panel().toggle_tag(1),
+            KeyCode::Char(' ') if ctrl => self.measure_dirs(),
             KeyCode::Char('s') if ctrl || alt => self.panel().search = Some(String::new()),
             KeyCode::Char('r') if ctrl => self.reload_all(),
             KeyCode::Char('u') if ctrl => self.panels.swap(0, 1),

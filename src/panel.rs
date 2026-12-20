@@ -131,6 +131,7 @@ pub struct Panel {
     pub list_area: ratatui::layout::Rect, // where the rows are, for mouse hits; empty when hidden
     pub area: ratatui::layout::Rect,      // whole panel incl. border
     pub tagged: HashSet<OsString>,
+    pub dir_sizes: std::collections::HashMap<OsString, u64>, // Ctrl-Space results, until the panel leaves the dir
     pub sort: SortKey,
     pub reverse: bool,
     pub show_hidden: bool,
@@ -151,6 +152,7 @@ impl Panel {
             list_area: Default::default(),
             area: Default::default(),
             tagged: HashSet::new(),
+            dir_sizes: Default::default(),
             sort: SortKey::Name,
             reverse: false,
             show_hidden: true,
@@ -184,6 +186,7 @@ impl Panel {
     pub fn set_listing(&mut self, loc: Loc, entries: Vec<Entry>) {
         if self.loc != loc {
             self.prev = Some(std::mem::replace(&mut self.loc, loc));
+            self.dir_sizes.clear();
         }
         self.entries = entries;
         self.tagged.clear();
@@ -356,8 +359,13 @@ impl Panel {
         false
     }
 
+    /// Size the UI shows for an entry: dirs only once Ctrl-Space measured them.
+    pub fn size_of(&self, e: &Entry) -> Option<u64> {
+        if e.is_dir { self.dir_sizes.get(&e.os).copied() } else { Some(e.size) }
+    }
+
     pub fn tagged_size(&self) -> u64 {
-        self.entries.iter().filter(|e| self.tagged.contains(&e.os)).map(|e| e.size).sum()
+        self.entries.iter().filter(|e| self.tagged.contains(&e.os)).filter_map(|e| self.size_of(e)).sum()
     }
 }
 
@@ -440,6 +448,24 @@ pub fn glob(p: &[u8], s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dir_size_counts_once_measured() {
+        let d = std::env::temp_dir().join(format!("xc-dirsize-{}", std::process::id()));
+        fs::create_dir_all(d.join("sub")).unwrap();
+        fs::write(d.join("sub/f"), [0u8; 1000]).unwrap();
+        fs::write(d.join("g"), [0u8; 10]).unwrap();
+        let mut p = Panel::new(d.clone());
+        p.tagged.extend(["sub".into(), "g".into()]);
+        assert_eq!(p.tagged_size(), 10); // unmeasured dir counts nothing (not its 4K inode)
+        p.dir_sizes.insert("sub".into(), crate::ops::tree_size_local(&d.join("sub")));
+        assert_eq!(p.tagged_size(), 1010);
+        p.reload();
+        assert_eq!(p.tagged_size(), 1010); // survives a reload
+        p.cd(Loc::Local(d.join("sub"))).unwrap();
+        assert!(p.dir_sizes.is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn glob_works() {
