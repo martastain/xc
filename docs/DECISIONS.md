@@ -157,3 +157,10 @@ Append-only log. Format: number, date, decision, why.
     x86_64-linux binary and publishes release `v<version>` with generated notes. Unlike nebula it then bumps
     the patch version on develop (only if develop still has the released version), so the next release
     needs no manual step; bump minor/major by hand. `check.yml` runs clippy (-D warnings) + tests on develop/PRs.
+
+46. **F5/F6 prefill the name for a single source; Shift-F5/F6 copy/rename in place (mc).** One file/dir →
+    the target field is `<other dir>/<name>`, so renaming on the way is a small edit; Shift-F5/F6 prefill
+    just the name (relative = this dir), with several tagged they prefill this dir. A single source whose
+    target's last component equals its own name means that exact target, not "into the dir of that name":
+    otherwise the unchanged prefill onto an existing `dir/foo` would make `dir/foo/foo`. It merges instead
+    (after the overwrite confirm), as F5 to the bare dir always did.

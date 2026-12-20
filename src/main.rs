@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 const HELP: &str = "\
-F1 help      F3 view     F4 edit     F5 copy     F6 move/rename
+F1 help      F3 view     F4 edit     F5 copy     F6 move/rename (Shift: in place)
 F7 mkdir     F8 delete   F9 menu     F10 quit    Esc+digit = F-key
 Tab other panel   Enter open/run/xdg-open   Ctrl-PgUp parent dir
 Mouse: double-click = Enter, right-drag = mark, header = sort, Shift+drag = copy text
@@ -688,6 +688,8 @@ impl App {
                 let key = [SortKey::Name, SortKey::Ext, SortKey::Mtime, SortKey::Size][n as usize - 3];
                 self.panel().set_sort(key);
             }
+            // Shift-F5/F6 (some terminals send F15/F16): copy/rename within this dir (mc)
+            KeyCode::F(n @ (5 | 6 | 15 | 16)) if n > 6 || k.modifiers.contains(KeyModifiers::SHIFT) => self.shift_transfer(n % 10 == 6),
             KeyCode::F(n) if !ctrl && !alt => self.fkey(n, term),
             KeyCode::Char(c @ '0'..='9') if alt => self.fkey(fnum(c), term),
             KeyCode::Tab if self.quick_view => self.qv_focus = true,
@@ -829,10 +831,7 @@ impl App {
             }
             5 | 6 if other_arc || (n == 6 && in_arc) => self.read_only(),
             7 | 8 if in_arc => self.read_only(),
-            5 | 6 if !targets.is_empty() => {
-                let (verb, act) = if n == 5 { ("Copy", Act::Copy(targets)) } else { ("Move", Act::Move(targets)) };
-                self.mode = Mode::Input { title: format!(" {verb} {what} to: "), text: TextInput::new(other), act };
-            }
+            5 | 6 if !targets.is_empty() => self.transfer_dialog(n == 6, targets, Some(other)),
             7 => self.mode = Mode::Input { title: " Make directory ".into(), text: TextInput::default(), act: Act::Mkdir },
             8 if !targets.is_empty() => {
                 let on = if self.panel().loc.is_remote() { format!(" on {}", self.panel().loc.title()) } else { String::new() };
@@ -963,6 +962,34 @@ impl App {
         };
     }
 
+    /// F5/F6 dialog. A single source gets its name prefilled, so renaming on the way is a small edit;
+    /// `dir: None` (Shift-F5/F6, mc) = just the name, i.e. copy/rename within this dir.
+    fn transfer_dialog(&mut self, mv: bool, targets: Vec<PathBuf>, dir: Option<String>) {
+        let name = match &targets[..] {
+            [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let text = match (dir, name) {
+            (Some(d), Some(n)) => format!("{}/{n}", d.trim_end_matches('/')),
+            (Some(d), None) => d,
+            (None, n) => n.unwrap_or_default(),
+        };
+        let what = what(&targets);
+        let (verb, act) = if mv { ("Move", Act::Move(targets)) } else { ("Copy", Act::Copy(targets)) };
+        self.mode = Mode::Input { title: format!(" {verb} {what} to: "), text: TextInput::new(text), act };
+    }
+
+    fn shift_transfer(&mut self, mv: bool) {
+        let p = &self.panels[self.active];
+        let (targets, here) = (p.targets(), p.loc.address());
+        match () {
+            _ if p.loc.is_archive() => self.read_only(),
+            _ if targets.is_empty() => {}
+            _ if targets.len() > 1 => self.transfer_dialog(mv, targets, Some(here)),
+            _ => self.transfer_dialog(mv, targets, None),
+        }
+    }
+
     fn transfer(&mut self, srcs: &[PathBuf], dest: &str, mv: bool) {
         let (dep, dest) = match self.resolve_dest(dest) {
             Ok(x) => x,
@@ -972,7 +999,9 @@ impl App {
         if src.is_archive() && !matches!(dep, Endpoint::Local) {
             return self.mode = Mode::Message("archives extract to local dirs only (for now)".into());
         }
-        let into_dir = dep.stat(&dest, true).is_ok_and(|m| m.is_dir);
+        // `dir/foo` for a single `foo` names the target itself (the prefilled case), never `dir/foo/foo`
+        let exact = matches!(srcs, [one] if one.file_name() == dest.file_name());
+        let into_dir = !exact && dep.stat(&dest, true).is_ok_and(|m| m.is_dir);
         let same = src.endpoint().is_some_and(|e| e.same(&dep));
         let pairs = match ops::plan(srcs, &dest, into_dir, same) {
             Err(e) => return self.mode = Mode::Message(e),

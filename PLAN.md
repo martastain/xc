@@ -40,6 +40,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.
 - `z words` / `zi` on the command line: zoxide jump / fzf pick; xc feeds every local cd to `zoxide add`.
 - F2 user menu: built-ins (pack, diff, du) + `[[menu]]` from config.toml; mc macros %f %d %s %t (uppercase = other panel).
+- F5/F6 with one item prefill `<other dir>/<name>` (rename while copying/moving); Shift-F5/F6 (mc): copy/rename in this dir, name prefilled.
 - Ctrl-Space (mc): size of the dir under the cursor (or of the tagged dirs); shown in the Size column and counted in the selection total.
 - Ctrl-X r: bulk rename in $EDITOR (tagged files, else the whole dir; one name per line).
 
