@@ -1306,7 +1306,7 @@ impl App {
                 let path = p.loc.child(&e.os);
                 self.open_archive(path);
             }
-            Some(e) if e.is_exec() && matches!(p.loc, Loc::Local(_)) => {
+            Some(e) if e.is_exec() && matches!(p.loc, Loc::Local(_)) && shell::is_program(&p.loc.child(&e.os)) => {
                 let (cmd, dir) = (format!("./{}", quote(&e.name)), p.loc.shell_dir());
                 shell::suspend(term, || shell::run(&cmd, &dir));
                 self.reload_all();

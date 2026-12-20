@@ -164,3 +164,8 @@ Append-only log. Format: number, date, decision, why.
     target's last component equals its own name means that exact target, not "into the dir of that name":
     otherwise the unchanged prefill onto an existing `dir/foo` would make `dir/foo/foo`. It merges instead
     (after the overwrite confirm), as F5 to the bare dir always did.
+
+47. **Enter runs a file only if it is a program, not just exec-flagged.** Samba/FAT/NTFS mounts set the x bit
+    on everything, so a video would be "executed". Exec bit + ELF magic or `#!` → run; anything else goes to
+    the association (xdg-open, F3 without a display). Content check instead of `xdg-mime`: scripts have an
+    association too (an editor), and it costs one 4-byte read with no subprocess.

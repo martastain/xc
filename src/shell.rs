@@ -79,6 +79,13 @@ pub fn open_with(var: &str, fallback: &str, file: &Path, dir: &Path) {
     let _ = Command::new("/bin/sh").arg("-c").arg(format!("{prog} \"$1\"")).arg("sh").arg(file).current_dir(dir).status();
 }
 
+/// Exec bit alone isn't enough to run on Enter (media on samba/FAT mounts has it set): only ELF or `#!`.
+pub fn is_program(file: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut head)).is_ok_and(|_| head == *b"\x7fELF" || head.starts_with(b"#!"))
+}
+
 pub fn has_display() -> bool {
     env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some()
 }
@@ -143,4 +150,19 @@ pub fn subshell(dir: &Path) -> Option<PathBuf> {
     let out = fs::read_to_string(&cwdf).ok().map(|s| PathBuf::from(s.trim_end_matches('\n')));
     let _ = fs::remove_dir_all(&tmp);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn program_detection() {
+        let d = std::env::temp_dir().join(format!("xc-prog-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, body, want) in [("sh", &b"#!/bin/sh\n"[..], true), ("elf", b"\x7fELF\x02", true), ("mkv", b"\x1aE\xdf\xa3..", false), ("tiny", b"#", false)] {
+            std::fs::write(d.join(name), body).unwrap();
+            assert_eq!(super::is_program(&d.join(name)), want, "{name}");
+        }
+        assert!(super::is_program(std::path::Path::new("/bin/sh")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
