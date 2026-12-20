@@ -1216,13 +1216,7 @@ impl App {
                 let ids = ops::user_id(fm.field(0)).and_then(|u| Ok((u, ops::group_id(fm.field(1))?)));
                 match ids {
                     Err(e) => errs.push(e),
-                    Ok((u, g)) => {
-                        for t in targets {
-                            if let Err(e) = std::os::unix::fs::lchown(t, u, g) {
-                                errs.push(format!("{}: {e}", t.display()));
-                            }
-                        }
-                    }
+                    Ok((u, g)) => targets.iter().for_each(|t| ops::chown_tree(t, u, g, fm.checked("Recursive"), &mut errs)),
                 }
             }
             form::Kind::Link { ep, kind, dir } => {
@@ -1242,6 +1236,11 @@ impl App {
             }
         }
         if !errs.is_empty() {
+            let more = errs.len().saturating_sub(10);
+            errs.truncate(10); // a recursive chown can fail on thousands of files
+            if more > 0 {
+                errs.push(format!("… and {more} more"));
+            }
             self.mode = Mode::Message(errs.join("\n"));
         }
         self.reload_all();

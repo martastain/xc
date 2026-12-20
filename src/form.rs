@@ -68,6 +68,7 @@ impl Form {
             Item::Note(what),
             Item::Text { label: "User (name or id)".into(), input: TextInput::new(user) },
             Item::Text { label: "Group (name or id)".into(), input: TextInput::new(group) },
+            Item::Check { label: "Recursive", on: false, row: 0 },
         ];
         items.extend(buttons("Set"));
         Form { title: " Chown ".into(), items, focus: 1, kind: Kind::Chown { targets } }
@@ -98,6 +99,11 @@ impl Form {
     pub fn field(&self, n: usize) -> &str {
         let i = self.items.iter().enumerate().filter(|(_, it)| matches!(it, Item::Text { .. })).nth(n).map_or(0, |(i, _)| i);
         self.text(i)
+    }
+
+    /// State of the first checkbox labelled `label`.
+    pub fn checked(&self, label: &str) -> bool {
+        self.items.iter().any(|it| matches!(it, Item::Check { label: l, on: true, .. } if *l == label))
     }
 
     /// Checked bits of a chmod form.
