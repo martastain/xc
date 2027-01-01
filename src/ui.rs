@@ -164,7 +164,7 @@ fn draw_panel(f: &mut Frame, area: Rect, p: &mut Panel, active: bool, pending: b
         if i == p.cursor && active {
             st = st.bg(pal().surface1);
         }
-        let size = if e.is_up() { "UP--DIR".into() } else { p.size_of(e).map_or("<DIR>".into(), human) };
+        let size = if e.is_up() { "UP--DIR".into() } else if p.measuring.contains(&e.os) { spinner().into() } else { p.size_of(e).map_or("<DIR>".into(), human) };
         let time = if e.is_up() {
             String::new()
         } else {

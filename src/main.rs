@@ -111,6 +111,8 @@ pub struct App {
     hosts: HashMap<String, Arc<Host>>,
     load_tx: mpsc::Sender<Load>,
     load_rx: mpsc::Receiver<Load>,
+    size_tx: mpsc::Sender<(Loc, OsString, Option<u64>)>, // Ctrl-Space: dir measured; None = cancelled or failed
+    size_rx: mpsc::Receiver<(Loc, OsString, Option<u64>)>,
     fetch_tx: mpsc::Sender<Fetched>,
     fetch_rx: mpsc::Receiver<Fetched>,
     fetched: Vec<Fetched>,
@@ -135,6 +137,7 @@ fn main() -> std::io::Result<()> {
     let (ix_tx, ix_rx) = mpsc::channel();
     let (bat_tx, bat_rx) = mpsc::channel();
     let (load_tx, load_rx) = mpsc::channel();
+    let (size_tx, size_rx) = mpsc::channel();
     let (fetch_tx, fetch_rx) = mpsc::channel();
     let mut app = App {
         panels: [Panel::new(cwd.clone()), Panel::new(cwd)],
@@ -158,6 +161,8 @@ fn main() -> std::io::Result<()> {
         hosts: HashMap::new(),
         load_tx,
         load_rx,
+        size_tx,
+        size_rx,
         fetch_tx,
         fetch_rx,
         fetched: Vec::new(),
@@ -198,7 +203,7 @@ fn main() -> std::io::Result<()> {
         // faster ticks while a panel loads, so the spinner turns
         let mut wait = Duration::from_millis(match &app.waiting {
             Some(_) => 30, // small files should open at once
-            None if app.panels.iter().any(|p| p.loading.is_some()) => 100,
+            None if app.panels.iter().any(|p| p.loading.is_some() || !p.measuring.is_empty()) => 100,
             None => 250,
         });
         while event::poll(wait)? {
@@ -481,6 +486,14 @@ impl App {
                 Err(e) => self.notices.push(format!("{}: {e}", loc.title())),
             }
         }
+        while let Ok((loc, dir, size)) = self.size_rx.try_recv() {
+            for p in self.panels.iter_mut().filter(|p| p.loc == loc) {
+                p.measuring.remove(&dir);
+                if let Some(s) = size {
+                    p.dir_sizes.insert(dir.clone(), s);
+                }
+            }
+        }
         // bat finished: swap highlighted lines in if the quick view still shows that file
         while let Ok((key, range, lines)) = self.bat_rx.try_recv() {
             if let Some((_, l)) = self.preview.as_mut().filter(|(k, _)| *k == key) {
@@ -575,18 +588,26 @@ impl App {
     }
 
     /// Ctrl-Space (mc): measure tagged dirs, else the dir under the cursor.
-    // shortcut: walks synchronously (UI blocks on huge or remote trees), move to a job if that bites
     fn measure_dirs(&mut self) {
-        let p = &self.panels[self.active];
+        let p = &mut self.panels[self.active];
         let Some(ep) = p.loc.endpoint() else { return self.read_only() };
         let picked: Vec<&panel::Entry> = if p.tagged.is_empty() { p.current().into_iter().collect() } else { p.entries.iter().filter(|e| p.tagged.contains(&e.os)).collect() };
-        let dirs: Vec<OsString> = picked.into_iter().filter(|e| e.is_dir && !e.is_up()).map(|e| e.os.clone()).collect();
-        let mut v = match ep.open() {
-            Ok(v) => v,
-            Err(e) => return self.mode = Mode::Message(e.to_string()),
-        };
-        let sizes: Vec<(OsString, u64)> = dirs.into_iter().map(|n| { let s = ops::tree_size(&mut v, &p.loc.child(&n)); (n, s) }).collect();
-        self.panel().dir_sizes.extend(sizes);
+        let dirs: Vec<OsString> = picked.into_iter().filter(|e| e.is_dir && !e.is_up() && !p.measuring.contains(&e.os)).map(|e| e.os.clone()).collect();
+        if dirs.is_empty() {
+            return;
+        }
+        p.measuring.extend(dirs.iter().cloned());
+        let (loc, tx) = (p.loc.clone(), self.size_tx.clone());
+        let title = format!("Size of {}", what(&dirs.iter().map(|d| loc.child(d)).collect::<Vec<_>>()));
+        self.jobs.spawn(title, move |p| {
+            let mut errs = Vec::new();
+            let mut v = ep.open().map_err(|e| errs.push(format!("connect: {e}"))).ok();
+            for d in dirs {
+                let size = v.as_mut().map(|v| ops::measure(v, &loc.child(&d), p, &mut errs)).filter(|_| !p.cancelled());
+                let _ = tx.send((loc.clone(), d, size));
+            }
+            errs
+        });
     }
 
     fn read_only(&mut self) {

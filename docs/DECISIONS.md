@@ -188,3 +188,7 @@ Append-only log. Format: number, date, decision, why.
     where the edited copy is (after quitting: on stderr). Not temp file + rename: that would change the owner and
     break hard links without SFTP telling us. So a cut upload can leave the remote file incomplete, with the
     full version kept locally. F3/F4 on a file whose upload is still running is refused.
+52. **Ctrl-Space measures in a job** with its own session; each dir's size appears when it's done (spinner until then)
+    and is dropped if the panel has left the dir. Unreadable dirs are reported instead of silently counting as 0.
+    The walk uses the attributes the listing already returns instead of a stat per file, which over SFTP was a
+    round trip each.

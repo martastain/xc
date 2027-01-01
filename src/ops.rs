@@ -76,10 +76,34 @@ pub fn delete(ep: &Endpoint, paths: &[PathBuf], p: &Progress) -> Vec<String> {
 }
 
 pub fn tree_size(v: &mut Vfs, path: &Path) -> u64 {
+    measure(v, path, &Progress::default(), &mut Vec::new())
+}
+
+/// Size of everything under `path`, symlinks not followed. What can't be read is reported and counts as 0.
+pub fn measure(v: &mut Vfs, path: &Path, p: &Progress, errs: &mut Vec<String>) -> u64 {
     match v.stat(path, false) {
-        Ok(m) if m.is_dir => v.read_dir(path).map(|es| es.iter().map(|(n, _)| tree_size(v, &path.join(n))).sum()).unwrap_or(0),
-        Ok(m) => m.size,
-        Err(_) => 0,
+        Ok(m) => measure_rec(v, path, &m, p, errs),
+        Err(e) => {
+            errs.push(format!("{}: {e}", path.display()));
+            0
+        }
+    }
+}
+
+fn measure_rec(v: &mut Vfs, path: &Path, m: &Meta, p: &Progress, errs: &mut Vec<String>) -> u64 {
+    if p.cancelled() {
+        return 0;
+    }
+    if !m.is_dir {
+        p.files.fetch_add(1, Relaxed);
+        return m.size;
+    }
+    match v.read_dir(path) {
+        Ok(es) => es.iter().map(|(n, m)| measure_rec(v, &path.join(n), m, p, errs)).sum(),
+        Err(e) => {
+            errs.push(format!("{}: {e}", path.display()));
+            0
+        }
     }
 }
 
@@ -446,6 +470,22 @@ mod tests {
         let remote = Endpoint::Sftp(std::sync::Arc::new(crate::sftp::Host::rclone("/".into())));
         tree_ops(&Endpoint::Local, &remote, "rc-up", false);
         tree_ops(&remote, &Endpoint::Local, "rc-down", false);
+    }
+
+    #[test]
+    fn measure_reports_and_cancels() {
+        let t = tmp("measure");
+        fs::create_dir_all(t.join("d/e")).unwrap();
+        fs::write(t.join("d/f"), [0u8; 100]).unwrap();
+        fs::write(t.join("d/e/g"), [0u8; 20]).unwrap();
+        let (p, mut errs) = (Progress::default(), Vec::new());
+        assert_eq!(measure(&mut Vfs::Local, &t, &p, &mut errs), 120);
+        assert_eq!((p.files.load(Relaxed), errs.len()), (2, 0));
+        assert_eq!(measure(&mut Vfs::Local, &t.join("nope"), &p, &mut errs), 0);
+        assert_eq!(errs.len(), 1);
+        p.cancel.store(true, Relaxed);
+        assert_eq!(measure(&mut Vfs::Local, &t, &p, &mut errs), 0);
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

@@ -132,6 +132,7 @@ pub struct Panel {
     pub area: ratatui::layout::Rect,      // whole panel incl. border
     pub tagged: HashSet<OsString>,
     pub dir_sizes: std::collections::HashMap<OsString, u64>, // Ctrl-Space results, until the panel leaves the dir
+    pub measuring: HashSet<OsString>, // dirs a Ctrl-Space job is working on
     pub sort: SortKey,
     pub reverse: bool,
     pub show_hidden: bool,
@@ -153,6 +154,7 @@ impl Panel {
             area: Default::default(),
             tagged: HashSet::new(),
             dir_sizes: Default::default(),
+            measuring: HashSet::new(),
             sort: SortKey::Name,
             reverse: false,
             show_hidden: true,
@@ -187,6 +189,7 @@ impl Panel {
         if self.loc != loc {
             self.prev = Some(std::mem::replace(&mut self.loc, loc));
             self.dir_sizes.clear();
+            self.measuring.clear();
         }
         self.entries = entries;
         self.tagged.clear();
