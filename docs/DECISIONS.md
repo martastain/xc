@@ -175,3 +175,8 @@ Append-only log. Format: number, date, decision, why.
     host, port; for rclone also the bucket), without the path: otherwise one host with many paths would push out
     the others. Kept in `$XDG_STATE_HOME/xc/recent`, apart from `state` and written on connect instead of on exit,
     so parallel xc instances don't lose each other's entries.
+
+49. **Releases also have an aarch64-linux binary.** Built and tested natively on GitHub's `ubuntu-24.04-arm`
+    runner (free for public repos), so no cross toolchain for the bundled C libraries. Each architecture builds
+    in a matrix job; one release job then publishes both, so a failed build releases nothing. `check.yml` runs on
+    both too, to catch ARM breakage before main moves. `install.sh` picks the binary by `uname -m`.

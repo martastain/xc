@@ -36,5 +36,5 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 - Never lose data: confirm overwrites/deletes, clean up partial files on cancel/error.
 - Archive entries are untrusted: reject absolute/`..` paths, never write through symlinks.
 - Commit per finished step on `develop` (default branch; user asked for git); clear messages. Releases: the
-  Release workflow (manual) fast-forwards `main`, tags `v<Cargo.toml version>` with a binary, bumps develop.
+  Release workflow (manual) fast-forwards `main`, tags `v<Cargo.toml version>` with x86_64 + aarch64 binaries, bumps develop.
 - `shortcut:` comments mark known limits (list them with grep).

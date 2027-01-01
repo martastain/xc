@@ -35,13 +35,16 @@ jobs:
           git push origin main
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  release:
+  build:
     needs: merge
     # merge is skipped on a push to main
     if: ${{ !failure() && !cancelled() }}
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ ubuntu-latest, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.runner }}
     permissions:
-      contents: write
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -59,15 +62,35 @@ jobs:
         run: |
           cargo test --locked
           cargo build --release --locked
-          tar czf xc-${{ steps.version.outputs.version }}-x86_64-linux.tar.gz -C target/release xc
+          tar czf "xc-${{ steps.version.outputs.version }}-$(uname -m)-linux.tar.gz" -C target/release xc
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xc-${{ runner.arch }}
+          path: xc-*.tar.gz
+          if-no-files-found: error
+
+  # one release once every architecture is built
+  release:
+    needs: [ merge, build ]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
 
       - name: Create a release
         uses: ncipollo/release-action@v1
         with:
-          tag: v${{ steps.version.outputs.version }}
+          tag: v${{ needs.build.outputs.version }}
           # on a manual run github.sha is the commit the run started from
           commit: ${{ needs.merge.outputs.sha || github.sha }}
-          name: xc ${{ steps.version.outputs.version }}
+          name: xc ${{ needs.build.outputs.version }}
           artifacts: xc-*.tar.gz
           allowUpdates: true
           replacesArtifacts: true

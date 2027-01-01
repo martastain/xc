@@ -16,4 +16,4 @@ curl -fsSL https://raw.githubusercontent.com/martastain/xc/main/install.sh | sh
 (colors, F2 user menu; see [docs/M5.md](docs/M5.md)).
 
 **Release:** work happens on `develop`. Run the *Release* workflow to fast-forward `main`, publish
-`v<version>` from `Cargo.toml` with a Linux binary, and bump the patch version on `develop`.
+`v<version>` from `Cargo.toml` with Linux binaries (x86_64, aarch64), and bump the patch version on `develop`.
