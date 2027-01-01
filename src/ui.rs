@@ -224,7 +224,7 @@ fn draw_dialog(f: &mut Frame, app: &mut App) {
                 .collect();
             v.push(Line::default());
             v.push(hint("Enter/click connect · type a letter to jump · Esc cancel"));
-            (" SFTP link (~/.ssh/config) ", v, pal().lavender)
+            (" SFTP link (recent first) ", v, pal().lavender)
         }
         Mode::Input { title, text, .. } => {
             input = Some(text);

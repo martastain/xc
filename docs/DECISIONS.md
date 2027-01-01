@@ -169,3 +169,9 @@ Append-only log. Format: number, date, decision, why.
     on everything, so a video would be "executed". Exec bit + ELF magic or `#!` → run; anything else goes to
     the association (xdg-open, F3 without a display). Content check instead of `xdg-mime`: scripts have an
     association too (an editor), and it costs one 4-byte read with no subprocess.
+
+48. **Recent connections in the SFTP link dialog.** The last 20 successful connections (from the dialog or `cd`)
+    come first, before ~/.ssh/config hosts and rclone remotes (no duplicates). One entry per connection (user,
+    host, port; for rclone also the bucket), without the path: otherwise one host with many paths would push out
+    the others. Kept in `$XDG_STATE_HOME/xc/recent`, apart from `state` and written on connect instead of on exit,
+    so parallel xc instances don't lose each other's entries.

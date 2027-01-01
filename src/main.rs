@@ -224,6 +224,30 @@ fn state_path() -> PathBuf {
     base.join("xc/state")
 }
 
+/// Last used connections, newest first, one address per line. Own file, rewritten on every connect,
+/// so several running xc's don't overwrite each other's entries on exit.
+fn recent_path() -> PathBuf {
+    state_path().with_file_name("recent")
+}
+
+fn recent_hosts() -> Vec<String> {
+    fs::read_to_string(recent_path()).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
+fn remember_host(addr: String) {
+    let path = recent_path();
+    // best effort, like save_state
+    let _ = path.parent().map(fs::create_dir_all);
+    let _ = fs::write(path, push_recent(recent_hosts(), addr).join("\n"));
+}
+
+fn push_recent(mut list: Vec<String>, addr: String) -> Vec<String> {
+    list.retain(|a| *a != addr);
+    list.insert(0, addr);
+    list.truncate(20);
+    list
+}
+
 fn load_state(app: &mut App) {
     let Ok(text) = fs::read_to_string(state_path()) else { return };
     for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
@@ -312,6 +336,13 @@ impl App {
         }
     }
 
+    /// Connect to a typed or picked address; a bare host name means its home dir.
+    fn connect_to(&mut self, term: &mut DefaultTerminal, addr: &str) {
+        // the fallback also takes "name:" of an rclone remote whose name parse_remote refuses (spaces)
+        let (dest, port, path) = sftp::parse_remote(addr).unwrap_or_else(|| (addr.trim_end_matches(':').to_string(), None, String::new()));
+        self.connect(term, dest, port, path);
+    }
+
     /// Connect (once per host) and open `path` ("" = remote home) in the active panel.
     /// Auth prompts, if any, happen on the real terminal.
     fn connect(&mut self, term: &mut DefaultTerminal, dest: String, port: Option<u16>, path: String) {
@@ -345,6 +376,7 @@ impl App {
                 return self.mode = Mode::Message(format!("ssh {}: {e}", h.label()));
             }
         }
+        remember_host(h.address());
         let path = if path.is_empty() { ".".to_string() } else { path };
         self.go(self.active, Loc::Sftp(h, PathBuf::from(path)), None);
     }
@@ -549,8 +581,7 @@ impl App {
                             act: Act::Connect,
                         };
                     }
-                    // rclone remotes are listed as "name:"
-                    KeyCode::Enter => return self.connect(term, hosts[sel].trim_end_matches(':').into(), None, String::new()),
+                    KeyCode::Enter => return self.connect_to(term, &hosts[sel]),
                     // type a letter to jump to the next host starting with it
                     KeyCode::Char(c) => {
                         if let Some(i) = (1..n).map(|i| (sel + i) % n).find(|&i| i > 0 && hosts[i].to_lowercase().starts_with(c.to_ascii_lowercase())) {
@@ -901,12 +932,7 @@ impl App {
             }
             Act::Tag(on) => self.panel().tag_glob(text.trim(), on),
             Act::Connect if text.trim().is_empty() => {}
-            Act::Connect => {
-                let t = text.trim();
-                // a bare host name means its home dir
-                let (dest, port, path) = sftp::parse_remote(t).unwrap_or_else(|| (t.to_string(), None, String::new()));
-                self.connect(term, dest, port, path);
-            }
+            Act::Connect => self.connect_to(term, text.trim()),
         }
     }
 
@@ -925,8 +951,12 @@ impl App {
             }
             menu::Cmd::Sftp => {
                 let mut hosts = vec!["Other host…".to_string()];
-                hosts.extend(menu::ssh_hosts());
-                hosts.extend(sftp::rclone_remotes().into_iter().map(|r| format!("{r}:")));
+                hosts.extend(recent_hosts());
+                for h in menu::ssh_hosts().into_iter().chain(sftp::rclone_remotes().into_iter().map(|r| format!("{r}:"))) {
+                    if !hosts.contains(&h) {
+                        hosts.push(h);
+                    }
+                }
                 self.mode = Mode::Hosts { sel: 0, hosts };
             }
             menu::Cmd::Select(on) => {
@@ -1493,6 +1523,15 @@ mod tests {
         assert_eq!(quote("plain.txt"), "plain.txt");
         assert_eq!(quote("my file"), "'my file'");
         assert_eq!(quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn recent_connections() {
+        let list = (0..20).map(|i| format!("h{i}")).collect();
+        let list = push_recent(list, "h5".into());
+        assert_eq!((list.len(), &list[0][..], &list[1][..], &list[19][..]), (20, "h5", "h0", "h19"));
+        let list = push_recent(list, "new".into());
+        assert_eq!((list.len(), &list[0][..], &list[19][..]), (20, "new", "h18"));
     }
 
     #[test]

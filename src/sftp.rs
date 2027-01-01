@@ -636,6 +636,15 @@ impl Host {
         }
     }
 
+    /// What to type to connect here again (home dir); same form as the F9 host list entries.
+    pub fn address(&self) -> String {
+        match self.port {
+            Some(p) => format!("sftp://{}:{p}", self.dest),
+            None if self.rclone && !self.dest.contains(':') => format!("{}:", self.dest),
+            None => self.dest.clone(), // host, or remote:bucket
+        }
+    }
+
     pub fn ssh(&self) -> Command {
         let mut c = Command::new(ssh_bin());
         c.arg("-o").arg(format!("ControlPath={}", ctl_path()));
@@ -763,6 +772,14 @@ mod tests {
         assert_eq!(parse_remote("/abs/path"), None);
         assert_eq!(parse_remote("-oProxyCommand=x:y"), None);
         assert_eq!(parse_remote("my file.txt"), None);
+    }
+
+    #[test]
+    fn host_address_reconnects() {
+        assert_eq!(Host::new("me@h".into(), None).address(), "me@h");
+        assert_eq!(parse_remote(&Host::new("me@h".into(), Some(2222)).address()), Some(("me@h".into(), Some(2222), "".into())));
+        assert_eq!(parse_remote(&Host::rclone("s3".into()).address()), Some(("s3".into(), None, "".into())));
+        assert_eq!(parse_remote(&Host::rclone("s3:bkt".into()).address()), Some(("s3".into(), None, "bkt".into())));
     }
 
     #[test]

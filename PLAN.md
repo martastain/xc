@@ -34,7 +34,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - Mouse: click = cursor, double-click = Enter, right-click/drag = mark, header click = sort, wheel scrolls; Shift+drag selects text.
 - Mouse in dialogs/F9 menu: buttons, list rows, menu titles/items, cursor in fields; click outside closes.
 - `cd name:path` on an rclone remote (S3 etc.) = remote panel via `rclone serve sftp --stdio`; also in F9 → SFTP / rclone link.
-- F9 pull-down menu (mc layout); Left/Right → SFTP link… picks a host from ~/.ssh/config.
+- F9 pull-down menu (mc layout); Left/Right → SFTP link… picks from the last 20 used connections, then ~/.ssh/config hosts and rclone remotes.
 - Ctrl-Q quick view (replaces the other panel; Tab focuses it, arrows/PgUp/PgDn/Home/End/Space/b scroll it, mouse wheel too). Alt-J jobs list (Del cancels). Alt-K key bar. Alt-I: other panel shows this dir (mc).
 - Alt-. hidden files (both panels, like mc) and Alt-K key bar are remembered across restarts (`$XDG_STATE_HOME/xc/state`).
 - SFTP: `cd sftp://host/path` or `cd host:path` on command line; hosts from ~/.ssh/config.
