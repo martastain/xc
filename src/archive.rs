@@ -1,13 +1,14 @@
 //! Read-only archive browsing (zip, tar.*), extraction and packing.
 //! Archive contents are untrusted input: see `safe()` and `no_symlink_on_way()`.
 use crate::jobs::Progress;
-use crate::ops::{tree_size_local, CANCELLED};
+use crate::ops::{cancelled, tree_size_local, CANCELLED};
 use crate::panel::Entry;
 use chrono::{Local, TimeZone};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -56,7 +57,7 @@ pub struct ArcEntry {
     pub mtime: SystemTime,
     pub mode: u32,
     pub link: Option<PathBuf>,
-    pub special: bool, // hardlink, device, fifo: listed, never extracted
+    pub special: bool, // hardlink, device, fifo, absurd link: listed, never extracted
 }
 
 pub struct Index {
@@ -70,7 +71,11 @@ pub struct Index {
 impl Index {
     pub fn read(path: &Path) -> io::Result<Index> {
         let kind = detect(&path.to_string_lossy()).ok_or_else(|| io::Error::other("not an archive"))?;
-        let mtime = fs::metadata(path)?.modified().unwrap_or(UNIX_EPOCH);
+        let m = fs::metadata(path)?;
+        if !m.is_file() {
+            return Err(io::Error::other("not a regular file")); // opening a pipe would block
+        }
+        let mtime = m.modified().unwrap_or(UNIX_EPOCH);
         let mut ix = Index { path: path.to_path_buf(), kind, mtime, entries: Vec::new(), unsafe_skipped: 0 };
         each_entry(path, kind, &Progress::default(), |e, _| {
             match e {
@@ -138,7 +143,7 @@ struct Counting<'a, R> {
 impl<R: Read> Read for Counting<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.p.cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+            return Err(cancelled());
         }
         let n = self.inner.read(buf)?;
         self.p.add(n as u64);
@@ -157,6 +162,8 @@ fn decoder<'a, R: Read + 'a>(r: R, c: Comp) -> io::Result<Box<dyn Read + 'a>> {
     })
 }
 
+const MAX_LINK: u64 = 4096; // PATH_MAX
+
 /// Walk every entry. `f` gets the sanitized entry (None = unsafe, skipped) and a reader for its data.
 fn each_entry(
     path: &Path,
@@ -169,7 +176,7 @@ fn each_entry(
             let mut z = zip::ZipArchive::new(BufReader::new(File::open(path)?)).map_err(io::Error::other)?;
             for i in 0..z.len() {
                 if p.cancelled() {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+                    return Err(cancelled());
                 }
                 let mut zf = z.by_index(i).map_err(io::Error::other)?;
                 let mtime = zf
@@ -180,9 +187,10 @@ fn each_entry(
                 let is_link = zf.is_symlink();
                 let mut link = None;
                 if is_link {
-                    let mut t = String::new();
-                    zf.read_to_string(&mut t)?;
-                    link = Some(PathBuf::from(t));
+                    // longer than any path: a decompression bomb
+                    let mut t = Vec::new();
+                    zf.by_ref().take(MAX_LINK + 1).read_to_end(&mut t)?;
+                    link = (t.len() as u64 <= MAX_LINK).then(|| PathBuf::from(OsString::from_vec(t)));
                 }
                 let e = zf.enclosed_name().as_deref().and_then(safe).map(|path| ArcEntry {
                     path,
@@ -190,8 +198,8 @@ fn each_entry(
                     size: zf.size(),
                     mtime,
                     mode: zf.unix_mode().map_or(if zf.is_dir() { 0o755 } else { 0o644 }, |m| m & 0o7777),
+                    special: is_link && link.is_none(),
                     link,
-                    special: false,
                 });
                 f(e, &mut zf)?;
             }
@@ -239,7 +247,7 @@ pub fn extract(ix: &Index, pairs: &[(PathBuf, PathBuf)], p: &Progress) -> Vec<St
         let out = if rel.as_os_str().is_empty() { d.clone() } else { d.join(rel) };
         p.set_current(e.path.to_string_lossy());
         if let Err(err) = write_entry(&e, data, d, &out, if zip { Some(p) } else { None }) {
-            if err.kind() == io::ErrorKind::Interrupted {
+            if p.cancelled() {
                 return Err(err);
             }
             errs.push(format!("{}: {err}", e.path.display()));
@@ -267,7 +275,7 @@ fn no_symlink_on_way(root: &Path, out: &Path) -> io::Result<()> {
 
 fn write_entry(e: &ArcEntry, data: &mut dyn Read, root: &Path, out: &Path, bytes: Option<&Progress>) -> io::Result<()> {
     if e.special {
-        return Err(io::Error::other("skipped (hardlink/device/fifo)"));
+        return Err(io::Error::other("skipped (hardlink/device/fifo/bad link)"));
     }
     no_symlink_on_way(root, out)?;
     if let Some(parent) = out.parent() {
@@ -303,7 +311,7 @@ fn write_entry(e: &ArcEntry, data: &mut dyn Read, root: &Path, out: &Path, bytes
             if let Some(p) = bytes {
                 p.add(n as u64);
                 if p.cancelled() {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
+                    return Err(cancelled());
                 }
             }
         }
@@ -374,21 +382,24 @@ impl Write for Enc {
     }
 }
 
-/// Every path to store, depth-first, as (absolute, name relative to `base`).
-fn walk(base: &Path, srcs: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
-    fn rec(base: &Path, p: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
+/// Every path to store, depth-first, as (absolute, name relative to `base`). What can't be listed is reported.
+fn walk(base: &Path, srcs: &[PathBuf], errs: &mut Vec<String>) -> Vec<(PathBuf, PathBuf)> {
+    fn rec(base: &Path, p: &Path, out: &mut Vec<(PathBuf, PathBuf)>, errs: &mut Vec<String>) {
         out.push((p.to_path_buf(), p.strip_prefix(base).unwrap_or(p).to_path_buf()));
         if fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
-            let mut kids: Vec<_> = fs::read_dir(p).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            let mut kids: Vec<PathBuf> = match fs::read_dir(p).and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect()) {
+                Ok(k) => k,
+                Err(e) => return errs.push(format!("{}: {e}", p.display())),
+            };
             kids.sort();
             for k in kids {
-                rec(base, &k, out);
+                rec(base, &k, out, errs);
             }
         }
     }
     let mut out = Vec::new();
     for s in srcs {
-        rec(base, s, &mut out);
+        rec(base, s, &mut out, errs);
     }
     out
 }
@@ -400,8 +411,8 @@ pub fn pack(base: &Path, srcs: &[PathBuf], out: &Path, p: &Progress) -> Vec<Stri
         return vec!["unknown archive type: use .zip, .tar, .tar.gz, .tar.xz, .tar.zst or .tar.bz2".into()];
     };
     p.total.store(srcs.iter().map(|s| tree_size_local(s)).sum(), Relaxed);
-    let items = walk(base, srcs);
     let mut errs = Vec::new();
+    let items = walk(base, srcs, &mut errs);
     let res = match kind {
         Kind::Zip => pack_zip(&items, out, p, &mut errs),
         Kind::Tar(c) => pack_tar(&items, out, c, p, &mut errs),
@@ -413,6 +424,20 @@ pub fn pack(base: &Path, srcs: &[PathBuf], out: &Path, p: &Progress) -> Vec<Stri
     errs
 }
 
+/// Metadata and, for a regular file, the open file of an item to pack; None (and a message) if it can't be packed.
+fn open_item(abs: &Path, errs: &mut Vec<String>) -> Option<(fs::Metadata, Option<File>)> {
+    let r = fs::symlink_metadata(abs).and_then(|m| {
+        if m.is_dir() || m.file_type().is_symlink() {
+            return Ok((m, None));
+        }
+        if !m.is_file() {
+            return Err(io::Error::other("skipped (pipe, socket or device)")); // opening one can block forever
+        }
+        File::open(abs).map(|f| (m, Some(f)))
+    });
+    r.map_err(|e| errs.push(format!("{}: {e}", abs.display()))).ok()
+}
+
 fn pack_tar(items: &[(PathBuf, PathBuf)], out: &Path, c: Comp, p: &Progress, errs: &mut Vec<String>) -> io::Result<()> {
     let mut b = tar::Builder::new(Enc::new(File::create(out)?, c)?);
     b.follow_symlinks(false);
@@ -420,26 +445,24 @@ fn pack_tar(items: &[(PathBuf, PathBuf)], out: &Path, c: Comp, p: &Progress, err
         if abs == out {
             continue; // packing into a dir we're packing
         }
-        let Ok(m) = fs::symlink_metadata(abs) else { continue };
+        let Some((m, file)) = open_item(abs, errs) else { continue };
         let mut h = tar::Header::new_gnu();
         h.set_metadata(&m);
         if m.file_type().is_symlink() {
             h.set_size(0);
             b.append_link(&mut h, rel, fs::read_link(abs)?)?;
-        } else if m.is_dir() {
+        } else if let Some(f) = file {
+            p.set_current(rel.to_string_lossy());
+            // the header already says how long it is: a file that changes meanwhile must not break the archive
+            let before = p.bytes.load(Relaxed);
+            b.append_data(&mut h, rel, Counting { inner: f.take(m.len()), p }.chain(io::repeat(0)).take(m.len()))?;
+            if p.bytes.load(Relaxed) - before < m.len() {
+                errs.push(format!("{}: got shorter while packing, filled up with zeros", abs.display()));
+            }
+            p.files.fetch_add(1, Relaxed);
+        } else {
             h.set_size(0);
             b.append_data(&mut h, rel, io::empty())?;
-        } else {
-            let f = match File::open(abs) {
-                Ok(f) => f,
-                Err(e) => {
-                    errs.push(format!("{}: {e}", abs.display()));
-                    continue;
-                }
-            };
-            p.set_current(rel.to_string_lossy());
-            b.append_data(&mut h, rel, Counting { inner: f, p })?;
-            p.files.fetch_add(1, Relaxed);
         }
     }
     b.into_inner()?.finish()
@@ -452,7 +475,7 @@ fn pack_zip(items: &[(PathBuf, PathBuf)], out: &Path, p: &Progress, errs: &mut V
         if abs == out {
             continue;
         }
-        let Ok(m) = fs::symlink_metadata(abs) else { continue };
+        let Some((m, file)) = open_item(abs, errs) else { continue };
         // shortcut: non-UTF-8 names are stored lossily; zip names are strings
         let name = rel.to_string_lossy();
         let mtime = m.modified().ok().map(chrono::DateTime::<Local>::from).map(|d| d.naive_local());
@@ -465,20 +488,13 @@ fn pack_zip(items: &[(PathBuf, PathBuf)], out: &Path, p: &Progress, errs: &mut V
         }
         if m.file_type().is_symlink() {
             z.add_symlink(name, fs::read_link(abs)?.to_string_lossy(), o).map_err(io::Error::other)?;
-        } else if m.is_dir() {
-            z.add_directory(name, o).map_err(io::Error::other)?;
-        } else {
-            let f = match File::open(abs) {
-                Ok(f) => f,
-                Err(e) => {
-                    errs.push(format!("{}: {e}", abs.display()));
-                    continue;
-                }
-            };
+        } else if let Some(f) = file {
             p.set_current(name.as_ref());
             z.start_file(name, o).map_err(io::Error::other)?;
             io::copy(&mut Counting { inner: f, p }, &mut z)?;
             p.files.fetch_add(1, Relaxed);
+        } else {
+            z.add_directory(name, o).map_err(io::Error::other)?;
         }
     }
     let mut w = z.finish().map_err(io::Error::other)?;
@@ -542,6 +558,100 @@ mod tests {
             assert_eq!(fs::read_link(dest.join("proj/link")).unwrap(), PathBuf::from("README"), "{ext}");
             fs::remove_dir_all(&t).unwrap();
         }
+    }
+
+    /// Run `f` on a thread; it must finish soon after `p` is cancelled.
+    fn cancels(p: std::sync::Arc<Progress>, f: impl FnOnce(&Progress) -> Vec<String> + Send + 'static) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.cancel.store(true, Relaxed);
+        std::thread::spawn(move || tx.send(f(&p)));
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("cancel ignored")
+    }
+
+    #[test]
+    fn cancel_ends_pack_and_extract() {
+        for ext in ["zip", "tar", "tar.gz", "tar.xz", "tar.zst", "tar.bz2"] {
+            let t = tmp(&format!("cancel-{ext}"));
+            let (src, out, part) = (tree(&t), t.join(format!("a.{ext}")), t.join(format!("b.{ext}")));
+            assert!(pack(&t, std::slice::from_ref(&src), &out, &Progress::default()).is_empty());
+            let (t2, part2) = (t.clone(), part.clone());
+            let errs = cancels(Default::default(), move |p| pack(&t2, &[src], &part2, p));
+            assert_eq!(errs, [CANCELLED], "{ext}");
+            assert!(!part.exists());
+            let (ix, d) = (Index::read(&out).unwrap(), t.join("x"));
+            assert_eq!(cancels(Default::default(), move |p| extract(&ix, &[("proj".into(), d)], p)), [CANCELLED], "{ext}");
+            fs::remove_dir_all(&t).unwrap();
+        }
+    }
+
+    #[test]
+    fn pack_reports_what_it_skips() {
+        for ext in ["zip", "tar"] {
+            let t = tmp(&format!("skips-{ext}"));
+            let (src, out) = (tree(&t), t.join(format!("out.{ext}")));
+            assert!(std::process::Command::new("mkfifo").arg(src.join("pipe")).status().unwrap().success());
+            let locked = src.join("src/deep");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0)).unwrap();
+            let root = fs::read_dir(&locked).is_ok(); // root reads everything
+            let errs = pack(&t, std::slice::from_ref(&src), &out, &Progress::default());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(errs.iter().any(|e| e.contains("pipe")), "{ext}: {errs:?}");
+            assert!(root || errs.iter().any(|e| e.contains("src/deep")), "{ext}: {errs:?}");
+            assert!(Index::read(&out).unwrap().find(Path::new("proj/README")).is_some());
+            fs::remove_dir_all(&t).unwrap();
+        }
+    }
+
+    /// Files whose size isn't what stat said, as with a log that is being written. /proc says 0, /sys says 4096.
+    #[test]
+    fn changing_files_keep_the_tar_readable() {
+        let t = tmp("grow");
+        let out = t.join("out.tar");
+        let srcs = ["/proc/version", "/sys/devices/system/cpu/online", "/etc/passwd"].map(PathBuf::from);
+        if !srcs.iter().all(|s| s.exists()) {
+            eprintln!("skipping: no /proc or /sys");
+            return fs::remove_dir_all(&t).unwrap();
+        }
+        let errs = pack(Path::new("/"), &srcs, &out, &Progress::default());
+        assert!(errs.len() == 1 && errs[0].contains("shorter"), "{errs:?}");
+        let ix = Index::read(&out).unwrap();
+        assert_eq!(ix.entries.len(), 3);
+        assert!(extract(&ix, &[("etc/passwd".into(), t.join("p"))], &Progress::default()).is_empty());
+        assert_eq!(fs::read(t.join("p")).unwrap(), fs::read("/etc/passwd").unwrap());
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn odd_zip_links() {
+        let t = tmp("ziplinks");
+        let out = t.join("l.zip");
+        let mut z = zip::ZipWriter::new(File::create(&out).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.add_symlink("bomb", "a".repeat(100_000), o).unwrap();
+        z.add_symlink("latin", "cafe", o).unwrap();
+        z.finish().unwrap();
+        // the zip crate only writes UTF-8 targets: patch one in, with its checksum
+        let (old, new) = (&b"cafe"[..], &b"caf\xe9"[..]);
+        let crc = |b: &[u8]| {
+            let mut c = flate2::Crc::new();
+            c.update(b);
+            c.sum().to_le_bytes()
+        };
+        let mut raw = fs::read(&out).unwrap();
+        for (a, b) in [(old, new), (&crc(old)[..], &crc(new)[..])] {
+            while let Some(i) = raw.windows(4).position(|w| w == a) {
+                raw[i..i + 4].copy_from_slice(b);
+            }
+        }
+        fs::write(&out, raw).unwrap();
+
+        let ix = Index::read(&out).unwrap();
+        let bomb = ix.find(Path::new("bomb")).unwrap();
+        assert!(bomb.special && bomb.link.is_none());
+        assert_eq!(ix.find(Path::new("latin")).unwrap().link, Some(PathBuf::from(OsString::from_vec(new.to_vec()))));
+        assert_eq!(extract(&ix, &[("bomb".into(), t.join("bomb"))], &Progress::default()).len(), 1);
+        assert!(!t.join("bomb").exists());
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

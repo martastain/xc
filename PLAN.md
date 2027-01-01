@@ -61,4 +61,5 @@ Small ones are marked `shortcut:` in the code.
 - F5/F6 to a typed `host:path` needs a connection to that host; open it once with `cd host:`.
 - chown and hard links are local only. Recursive chown runs on the UI thread; chmod isn't recursive.
 - Overwriting is confirmed once per copy; files inside merged dirs are then replaced without asking.
+- Pipes, sockets and devices aren't copied or packed (reported); moving them within one filesystem works.
 - The ssh connection stays open for 10 minutes after quitting (ControlPersist), so reconnecting is instant.

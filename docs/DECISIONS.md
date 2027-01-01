@@ -215,3 +215,9 @@ Append-only log. Format: number, date, decision, why.
     often store the file only then). Only "not found" means a target doesn't exist; any other error stops F5/F6
     before the job, since a dead connection used to skip the overwrite question. Remote commands run as
     `cd <dir> || exit; <cmd>`, so nothing runs in the home dir when the dir is gone.
+57. **Packing reports everything it leaves out, and a tar entry is exactly as long as its header says.** Unreadable dirs
+    used to be skipped silently. A file that grows while being packed is cut at its first size, one that shrinks is filled
+    up with zeros and reported; either way the archive stays readable. Cancel isn't `ErrorKind::Interrupted` any more:
+    `io::copy` retries on that, so a cancelled pack never ended. Zip link targets are read as bytes, at most 4096.
+58. **Everything xc puts in the temp dir goes into a `TmpDir`** (0700, never an existing dir), including the startup files of the
+    Ctrl-O shell.

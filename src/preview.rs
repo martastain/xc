@@ -73,8 +73,15 @@ fn build(app: &mut App, key: &str) -> Vec<Line<'static>> {
                     None => out.push(dim("reading archive…")),
                 }
             } else {
+                let text = match file(&path) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        out.push(dim(&err.to_string()));
+                        return out;
+                    }
+                };
                 let skip = out.len(); // header lines stay; bat replaces the text lines
-                out.extend(file(&path));
+                out.extend(text);
                 let end = out.len();
                 if bat_available() && !out.last().is_some_and(is_hex) {
                     bat(path, skip..end, key.to_string(), tx);
@@ -113,15 +120,16 @@ fn listing(entries: &[Entry]) -> Vec<Line<'static>> {
 }
 
 /// Plain text right away; bat's colored version replaces it when ready (see `bat`).
-fn file(path: &Path) -> Vec<Line<'static>> {
+fn file(path: &Path) -> std::io::Result<Vec<Line<'static>>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("pipe, socket or device")); // opening one can block forever
+    }
     let mut buf = Vec::new();
-    if let Err(e) = File::open(path).and_then(|f| f.take(MAX_READ).read_to_end(&mut buf)) {
-        return vec![dim(&e.to_string())];
-    }
+    File::open(path)?.take(MAX_READ).read_to_end(&mut buf)?;
     if buf.iter().take(8192).any(|&b| b == 0) {
-        return hex(&buf);
+        return Ok(hex(&buf));
     }
-    String::from_utf8_lossy(&buf).lines().map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(pal().text))).collect()
+    Ok(String::from_utf8_lossy(&buf).lines().map(|l| Line::styled(l.replace('\t', "    "), Style::new().fg(pal().text))).collect())
 }
 
 fn is_hex(l: &Line) -> bool {
@@ -262,7 +270,9 @@ mod tests {
     fn binary_detected() {
         let t = crate::ops::tmp("pv");
         std::fs::write(t.join("b"), [0u8, 1, 2]).unwrap();
-        let l = file(&t.join("b"));
+        assert!(std::process::Command::new("mkfifo").arg(t.join("pipe")).status().unwrap().success());
+        assert!(file(&t.join("pipe")).is_err()); // and doesn't hang the UI
+        let l = file(&t.join("b")).unwrap();
         let s: String = l[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(s.starts_with("00000000"));
         std::fs::remove_dir_all(&t).unwrap();
