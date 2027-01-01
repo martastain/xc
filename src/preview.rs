@@ -3,7 +3,7 @@ use crate::archive;
 use crate::panel::{Entry, Loc};
 use crate::config::pal;
 use crate::ui::{human, perms};
-use crate::App;
+use crate::app::App;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::fs::File;

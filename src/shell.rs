@@ -108,7 +108,7 @@ pub fn open_detached(file: &Path, dir: &Path) {
 /// (bash, zsh and fish; other shells just run and the panel stays put).
 pub fn subshell(dir: &Path) -> Option<PathBuf> {
     let sh = shell();
-    let private = crate::TmpDir::new().ok()?; // the shell runs what's in here
+    let private = crate::app::TmpDir::new().ok()?; // the shell runs what's in here
     let tmp = &private.0;
     let cwdf = tmp.join("cwd");
     let q = format!("'{}'", cwdf.display()); // shortcut: assumes TMPDIR has no single quote

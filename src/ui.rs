@@ -1,6 +1,6 @@
 use crate::panel::{Panel, SortKey};
 use crate::config::pal;
-use crate::{App, Hit, Mode};
+use crate::app::{App, Hit, Mode};
 use chrono::{DateTime, Local};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
