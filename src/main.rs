@@ -86,8 +86,8 @@ pub enum Hit {
     Item(usize, usize), // form item; for a text field also the chars scrolled off the left
 }
 
-/// Result of a background (remote) listing: panel, generation, location, entries, cursor target.
-type Load = (usize, u64, Loc, std::io::Result<Vec<panel::Entry>>, Option<OsString>);
+/// Result of a background (remote) listing: generation, location, entries, cursor target.
+type Load = (u64, Loc, std::io::Result<Vec<panel::Entry>>, Option<OsString>);
 
 pub struct App {
     pub panels: [Panel; 2],
@@ -109,6 +109,7 @@ pub struct App {
     pub bat_tx: mpsc::Sender<(String, std::ops::Range<usize>, Vec<Line<'static>>)>,
     bat_rx: mpsc::Receiver<(String, std::ops::Range<usize>, Vec<Line<'static>>)>,
     hosts: HashMap<String, Arc<Host>>,
+    generation: u64, // of the last remote listing started, in either panel
     load_tx: mpsc::Sender<Load>,
     load_rx: mpsc::Receiver<Load>,
     size_tx: mpsc::Sender<(Loc, OsString, Option<u64>)>, // Ctrl-Space: dir measured; None = cancelled or failed
@@ -159,6 +160,7 @@ fn main() -> std::io::Result<()> {
         bat_tx,
         bat_rx,
         hosts: HashMap::new(),
+        generation: 0,
         load_tx,
         load_rx,
         size_tx,
@@ -218,9 +220,11 @@ fn main() -> std::io::Result<()> {
             }
         }
         // our own read_dir triggers Access events; ignore those or we'd reload forever
-        let dirty = rx.try_iter().any(|e| e.is_ok_and(|e| !matches!(e.kind, EventKind::Access(_))));
+        // count, not any: it must empty the queue, a big copy leaves thousands of events in it
+        let dirty = rx.try_iter().filter(|e| e.as_ref().is_ok_and(|e| !matches!(e.kind, EventKind::Access(_)))).count() > 0;
         if dirty {
-            app.reload_all();
+            // only local dirs are watched; remote panels skip themselves here
+            app.panels.iter_mut().for_each(Panel::reload);
         }
         app.background();
         if !app.quit {
@@ -339,7 +343,8 @@ impl App {
             return;
         }
         let p = &mut self.panels[i];
-        p.generation += 1;
+        self.generation += 1;
+        p.generation = self.generation;
         p.loading = Some(loc.title());
         let (generation, hidden, tx) = (p.generation, p.show_hidden, self.load_tx.clone());
         std::thread::spawn(move || {
@@ -347,12 +352,12 @@ impl App {
             let loc = match loc {
                 Loc::Sftp(h, p) if p.is_relative() => match h.with_ui(|s| s.realpath(&p)) {
                     Ok(real) => Loc::Sftp(h, real),
-                    Err(e) => return drop(tx.send((i, generation, Loc::Sftp(h, p), Err(e), select))),
+                    Err(e) => return drop(tx.send((generation, Loc::Sftp(h, p), Err(e), select))),
                 },
                 l => l,
             };
             let r = panel::list(&loc, hidden);
-            let _ = tx.send((i, generation, loc, r, select));
+            let _ = tx.send((generation, loc, r, select));
         });
     }
 
@@ -464,11 +469,11 @@ impl App {
                 Err(_) => {}
             }
         }
-        while let Ok((i, generation, loc, r, select)) = self.load_rx.try_recv() {
-            let p = &mut self.panels[i];
-            if p.generation != generation {
+        while let Ok((generation, loc, r, select)) = self.load_rx.try_recv() {
+            // found by generation, not by index: the panels may have been swapped meanwhile
+            let Some(p) = self.panels.iter_mut().find(|p| p.loading.is_some() && p.generation == generation) else {
                 continue; // superseded by a later navigation
-            }
+            };
             p.loading = None;
             match r {
                 Ok(entries) if p.loc == loc => {

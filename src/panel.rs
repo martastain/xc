@@ -137,7 +137,7 @@ pub struct Panel {
     pub reverse: bool,
     pub show_hidden: bool,
     pub search: Option<String>,
-    pub generation: u64,      // bumped per async load; only the latest result is applied
+    pub generation: u64,      // of this panel's latest async load (unique in the app); only that result is applied
     pub loading: Option<String>, // title of the location being loaded (remote)
 }
 
@@ -191,6 +191,7 @@ impl Panel {
             self.dir_sizes.clear();
             self.measuring.clear();
         }
+        self.loading = None; // a remote listing still on its way is outdated now
         self.entries = entries;
         self.tagged.clear();
         self.cursor = 0;
@@ -465,8 +466,10 @@ mod tests {
         assert_eq!(p.tagged_size(), 1010);
         p.reload();
         assert_eq!(p.tagged_size(), 1010); // survives a reload
+        p.loading = Some("slow:/".into());
         p.cd(Loc::Local(d.join("sub"))).unwrap();
         assert!(p.dir_sizes.is_empty());
+        assert!(p.loading.is_none()); // a late remote listing must not pull the panel back
         fs::remove_dir_all(&d).unwrap();
     }
 

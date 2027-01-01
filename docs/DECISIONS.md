@@ -197,3 +197,8 @@ Append-only log. Format: number, date, decision, why.
     use. Dir compare is issue #1, theming (not only Catppuccin flavors) issue #2. Configurable keys are dropped.
     The milestone specs (`docs/M2.md`–`M5.md`) are removed, git history has them; the config and user menu reference
     moved to `docs/CONFIG.md`, known limits to `PLAN.md`. License: MIT.
+
+54. **File change events reload local panels only, and are drained every tick.** A download into a watched dir
+    queues an event per write. Handling one per tick and reloading the remote panel each time kept its spinner going
+    long after the download, with listing threads piling up. Remote panels reload when a job ends or on Ctrl-R.
+    Listing results are matched by an app-wide generation number, so Ctrl-U during a load doesn't lose them.
