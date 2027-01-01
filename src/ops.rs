@@ -472,7 +472,7 @@ mod tests {
         assert!(copy_file(&mut Vfs::Local, &s, &mut Vfs::Local, &d, true, &m, &p).is_err());
         assert_eq!((fs::read(&d).unwrap(), names(&t)), (b"old".to_vec(), vec!["d".to_string(), "s".into()]));
         // unreadable source (root reads everything)
-        fs::set_permissions(&s, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&s, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::File::open(&s).is_err() {
             assert_eq!(local(&s, &d, false).len(), 1);
             assert_eq!((fs::read(&d).unwrap(), names(&t).len()), (b"old".to_vec(), 2));

@@ -108,10 +108,6 @@ impl Index {
         self.entries.iter().find(|e| e.path == inner)
     }
 
-    pub fn is_dir(&self, inner: &Path) -> bool {
-        inner.as_os_str().is_empty() || self.entries.iter().any(|e| e.path.starts_with(inner) && (e.path != inner || e.is_dir))
-    }
-
     pub fn size_under(&self, inner: &Path) -> u64 {
         self.entries.iter().filter(|e| e.path.starts_with(inner)).map(|e| e.size).sum()
     }
@@ -539,7 +535,7 @@ mod tests {
             assert_eq!(root, vec!["proj"], "{ext}");
             let names: Vec<String> = ix.list(Path::new("proj")).into_iter().map(|e| e.name).collect();
             assert_eq!(names, vec!["README", "link", "src"], "{ext}");
-            assert!(ix.is_dir(Path::new("proj/src/deep")));
+            assert!(ix.list(Path::new("proj/src")).iter().any(|e| e.name == "deep" && e.is_dir));
 
             let dest = t.join("x");
             fs::create_dir(&dest).unwrap();
@@ -591,7 +587,7 @@ mod tests {
             let (src, out) = (tree(&t), t.join(format!("out.{ext}")));
             assert!(std::process::Command::new("mkfifo").arg(src.join("pipe")).status().unwrap().success());
             let locked = src.join("src/deep");
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
             let root = fs::read_dir(&locked).is_ok(); // root reads everything
             let errs = pack(&t, std::slice::from_ref(&src), &out, &Progress::default());
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
