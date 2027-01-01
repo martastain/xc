@@ -13,7 +13,7 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 - `PLAN.md` — design, key map, what we don't do, known limits. No roadmap here, see *Planning*.
 - `docs/DECISIONS.md` — numbered decision log; append, don't rewrite history.
 - `docs/CONFIG.md` — config.toml and F2 user menu reference.
-- `README.md` — goals, non-goals, tools. Keys are also in `HELP` (main.rs, F1).
+- `README.md` — goals, non-goals, tools. Keys are also in `HELP` (app/keys.rs, F1).
 
 ## Planning
 - New features, bugs and milestones are tracked on GitHub (https://github.com/martastain/xc/issues, `gh issue list`),
@@ -22,11 +22,15 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 - "M1"–"M5" in the decision log are the milestones before 1.0.0; their specs are in the git history (`docs/M*.md`).
 
 ## Layout
-- `src/main.rs` — App, event loop, key handling, dialogs (Mode/Act).
+- `src/main.rs` — modules, `--version`, start.
+- `src/app.rs` — App (Mode/Act/Hit), event loop, results of background work. Its methods are split by job:
+  `app/keys.rs` keyboard + F9 commands, `app/mouse.rs`, `app/actions.rs` copy/pack/rename/chmod/links,
+  `app/nav.rs` cd, connect, Enter, command line, `app/fetch.rs` F3/F4 on non-local files + `TmpDir`.
+- `src/state.rs` — remembered toggles and recent connections.
 - `src/panel.rs` — Panel: location, listing, sort, selection, quick search.
 - `src/ops.rs` — copy/move/delete/measure over any pair of endpoints, with progress + cancel; fetch/store for F3/F4.
 - `src/shell.rs` — suspend TUI, run commands, Ctrl-O subshell with cwd follow.
-- `src/ui.rs` — drawing.
+- `src/ui.rs` — drawing: panels, jobs, quick view; `ui/dialog.rs` dialogs, forms, F9 menu.
 - `src/config.rs` — config.toml: palette (Catppuccin Mocha by default) and user menu entries.
 - `src/jobs.rs` — background jobs: thread + atomic progress + done channel.
 - `src/archive.rs` — archive detect/index/list/extract/pack (untrusted input!).
@@ -45,6 +49,7 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 - Never lose data: confirm overwrites/deletes, clean up partial files on cancel/error.
   Keep an edited copy until its upload succeeded.
 - Archive entries are untrusted: reject absolute/`..` paths, never write through symlinks.
+- Split files by job when they pass ~500 lines of code (tests not counted; they stay next to their code).
 - Commit per finished step on `develop` (default branch; user asked for git); clear messages. Releases: the
   Release workflow (manual) fast-forwards `main`, tags `v<Cargo.toml version>` with x86_64 + aarch64 binaries, bumps develop.
 - `shortcut:` comments mark known limits (list them with grep).

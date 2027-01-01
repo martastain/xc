@@ -1,5 +1,5 @@
 //! Multi-field dialogs (chmod, chown, links): text fields, checkboxes and buttons with focus.
-//! Drawing lives in ui.rs (`draw_form`); what a form *does* on submit lives in main.rs.
+//! Drawing lives in ui/dialog.rs (`draw_form`); what a form *does* on submit lives in app/actions.rs.
 use crate::input::TextInput;
 use crate::vfs::Endpoint;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
