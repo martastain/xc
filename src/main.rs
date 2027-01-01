@@ -1456,30 +1456,64 @@ impl App {
 /// shortcut: synchronous transfer on the UI thread; fine for the text files people view/edit.
 fn remote_open(term: &mut DefaultTerminal, h: &Host, file: &Path, var: &str, fb: &str, edit: bool) -> std::io::Result<()> {
     use std::io::{Read, Write};
-    let tmp = env::temp_dir().join(format!("xc-remote-{}", std::process::id()));
-    fs::create_dir_all(&tmp)?;
-    let local = tmp.join(file.file_name().unwrap_or_default());
+    let tmp = TmpDir::new()?;
+    let local = tmp.0.join(file.file_name().unwrap_or_default());
     let mode = h.with_ui(|s| {
         let mut data = Vec::new();
         s.reader(file)?.read_to_end(&mut data)?;
         fs::write(&local, &data)?;
         Ok(s.stat(file)?.mode())
-    });
-    let res = mode.and_then(|mode| {
-        let before = fs::metadata(&local)?.modified()?;
-        shell::suspend(term, || shell::open_with(var, fb, &local, &tmp));
-        if edit && fs::metadata(&local)?.modified()? != before {
-            let data = fs::read(&local)?;
+    })?;
+    let before = fs::metadata(&local)?.modified()?;
+    shell::suspend(term, || shell::open_with(var, fb, &local, &tmp.0));
+    if edit && fs::metadata(&local)?.modified()? != before {
+        // the only copy of the user's edit: it goes away only once the upload succeeded
+        let dir = tmp.keep();
+        let up = fs::read(&local).and_then(|data| {
             h.with_ui(|s| {
                 let mut w = s.writer(file, mode)?;
                 w.write_all(&data)?;
                 w.flush()
-            })?;
+            })
+        });
+        up.map_err(|e| std::io::Error::new(e.kind(), not_uploaded(&e, &local)))?;
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+fn not_uploaded(e: &std::io::Error, local: &Path) -> String {
+    format!("upload failed: {e}\nThe remote file may be incomplete. Your edited copy is kept in\n{}", local.display())
+}
+
+/// Private (0700) temp dir, removed on drop. Each has its own name, so a kept one is never reused.
+struct TmpDir(PathBuf);
+
+impl TmpDir {
+    fn new() -> std::io::Result<TmpDir> {
+        use std::os::unix::fs::DirBuilderExt;
+        for n in 0.. {
+            let d = env::temp_dir().join(format!("xc-file-{}-{n}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&d) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => return r.map(|()| TmpDir(d)),
+            }
         }
-        Ok(())
-    });
-    let _ = fs::remove_dir_all(&tmp);
-    res
+        unreachable!()
+    }
+
+    /// Leave the dir on disk.
+    fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 fn what(paths: &[PathBuf]) -> String {
@@ -1523,6 +1557,19 @@ mod tests {
         assert_eq!(quote("plain.txt"), "plain.txt");
         assert_eq!(quote("my file"), "'my file'");
         assert_eq!(quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn tmp_dir_is_private_and_kept_on_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (TmpDir::new().unwrap(), TmpDir::new().unwrap());
+        let (pa, pb) = (a.0.clone(), b.0.clone());
+        assert_ne!(pa, pb);
+        assert_eq!(fs::metadata(&pa).unwrap().permissions().mode() & 0o777, 0o700);
+        drop(a);
+        assert_eq!(b.keep(), pb);
+        assert!(!pa.exists() && pb.exists());
+        fs::remove_dir_all(pb).unwrap();
     }
 
     #[test]
