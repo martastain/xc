@@ -23,14 +23,14 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 
 ## Layout
 - `src/main.rs` — modules, `--version`, start.
-- `src/app.rs` — App (Mode/Act/Hit), event loop, results of background work. Its methods are split by job:
+- `src/app/mod.rs` — App (Mode/Act/Hit), event loop, results of background work. Its methods are split by job:
   `app/keys.rs` keyboard + F9 commands, `app/mouse.rs`, `app/actions.rs` copy/pack/rename/chmod/links,
   `app/nav.rs` cd, connect, Enter, command line, `app/fetch.rs` F3/F4 on non-local files + `TmpDir`.
 - `src/state.rs` — remembered toggles and recent connections.
 - `src/panel.rs` — Panel: location, listing, sort, selection, quick search.
 - `src/ops.rs` — copy/move/delete/measure over any pair of endpoints, with progress + cancel; fetch/store for F3/F4.
 - `src/shell.rs` — suspend TUI, run commands, Ctrl-O subshell with cwd follow.
-- `src/ui.rs` — drawing: panels, jobs, quick view; `ui/dialog.rs` dialogs, forms, F9 menu.
+- `src/ui/mod.rs` — drawing: panels, jobs, quick view; `ui/dialog.rs` dialogs, forms, F9 menu.
 - `src/config.rs` — config.toml: palette (Catppuccin Mocha by default) and user menu entries.
 - `src/jobs.rs` — background jobs: thread + atomic progress + done channel.
 - `src/archive.rs` — archive detect/index/list/extract/pack (untrusted input!).
@@ -50,6 +50,7 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
   Keep an edited copy until its upload succeeded.
 - Archive entries are untrusted: reject absolute/`..` paths, never write through symlinks.
 - Split files by job when they pass ~500 lines of code (tests not counted; they stay next to their code).
+  A module with submodules is `<name>/mod.rs`, not `<name>.rs` next to the directory.
 - Commit per finished step on `develop` (default branch; user asked for git); clear messages. Releases: the
   Release workflow (manual) fast-forwards `main`, tags `v<Cargo.toml version>` with x86_64 + aarch64 binaries, bumps develop.
 - `shortcut:` comments mark known limits (list them with grep).
