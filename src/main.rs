@@ -1138,13 +1138,24 @@ impl App {
         }
         // `dir/foo` for a single `foo` names the target itself (the prefilled case), never `dir/foo/foo`
         let exact = matches!(srcs, [one] if one.file_name() == dest.file_name());
-        let into_dir = !exact && dep.stat(&dest, true).is_ok_and(|m| m.is_dir);
+        let unknown = |e: std::io::Error| Mode::Message(format!("can't check the target: {e}\nNothing was done; try again."));
+        let into_dir = !exact
+            && match dep.lookup(&dest, true) {
+                Ok(m) => m.is_some_and(|m| m.is_dir),
+                Err(e) => return self.mode = unknown(e),
+            };
         let same = src.endpoint().is_some_and(|e| e.same(&dep));
         let pairs = match ops::plan(srcs, &dest, into_dir, same) {
             Err(e) => return self.mode = Mode::Message(e),
             Ok(p) => p,
         };
-        let n_conflicts = pairs.iter().filter(|(_, d)| dep.stat(d, false).is_ok()).count();
+        let mut n_conflicts = 0;
+        for (_, d) in &pairs {
+            match dep.lookup(d, false) {
+                Ok(m) => n_conflicts += m.is_some() as usize,
+                Err(e) => return self.mode = unknown(e),
+            }
+        }
         let title = format!("{} {}", if mv { "Move" } else { "Copy" }, what(srcs));
         let go = move |app: &mut App| {
             app.panels[app.active].tagged.clear();

@@ -1,6 +1,6 @@
 //! Minimal SFTP v3 client over `ssh -s <host> sftp` (or any process speaking SFTP on stdio).
 //! One authenticated ssh ControlMaster per host; every Session is a cheap multiplexed channel.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -350,11 +350,13 @@ impl Session {
         self.call_status(CLOSE, &b)
     }
 
-    /// Entries without `.` and `..`; attrs are lstat-style (symlinks not followed).
+    /// Entries without `.` and `..`, each name once. Names end up in local paths and the server may be hostile,
+    /// so one that isn't a plain file name fails the listing. Attrs are lstat-style (symlinks not followed).
     pub fn read_dir(&mut self, p: &Path) -> io::Result<Vec<(OsString, Attrs)>> {
         let (t, b) = self.call_path(OPENDIR, p)?;
         let h = Self::handle(t, &b)?;
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         let mut hb = Vec::new();
         put_str(&mut hb, &h);
         let res = loop {
@@ -375,7 +377,10 @@ impl Session {
                     let name = c.bytes()?.to_vec();
                     c.bytes()?; // longname
                     let a = c.attrs()?;
-                    if name != b"." && name != b".." {
+                    if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsafe file name from the server: {:?}", String::from_utf8_lossy(&name))));
+                    }
+                    if name != b"." && name != b".." && seen.insert(name.clone()) {
                         out.push((OsString::from_vec(name), a));
                     }
                 }
@@ -542,7 +547,7 @@ impl Drop for FileReader<'_> {
     }
 }
 
-/// Pipelined writer. `flush()` waits for every outstanding write status: call it to see errors.
+/// Pipelined writer. `flush()` waits for every outstanding write status, `finish()` also for the close.
 pub struct FileWriter<'a> {
     s: &'a mut Session,
     h: Vec<u8>,
@@ -583,8 +588,19 @@ impl Write for FileWriter<'_> {
     }
 }
 
+impl crate::vfs::Out for FileWriter<'_> {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        self.flush()?;
+        let h = std::mem::take(&mut self.h);
+        self.s.close(&h)
+    }
+}
+
 impl Drop for FileWriter<'_> {
     fn drop(&mut self) {
+        if self.h.is_empty() {
+            return; // finished
+        }
         while !self.pending.is_empty() {
             if self.wait_one().is_err() && self.pending.is_empty() {
                 break;
@@ -719,11 +735,11 @@ impl Host {
         r
     }
 
-    /// `ssh -t host 'cd <dir> && <cmd>'` (cmd None = login shell).
+    /// `ssh -t host 'cd <dir> || exit; <cmd>'` (cmd None = login shell).
     pub fn remote_cmd(&self, dir: &Path, cmd: Option<&str>) -> Command {
         let q = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));
         let run = match cmd {
-            Some(c) => format!("cd {q} && {c}"),
+            Some(c) => format!("cd {q} || exit; {c}"), // not &&: in `a; b` only a would depend on it,
             None => format!("cd {q} && exec \"${{SHELL:-/bin/sh}}\" -l"),
         };
         let mut c = self.ssh();
@@ -765,6 +781,104 @@ mod tests {
         let mut c = Command::new(SERVER);
         c.current_dir(dir);
         Some(Session::spawn(c).unwrap())
+    }
+
+    /// A session whose server sends these replies (type, body after the request id), then `dies` or stays silent.
+    /// Requests are numbered from 1, so replies can be written down in advance.
+    fn canned(dir: &Path, replies: &[(u8, Vec<u8>)], dies: bool) -> Session {
+        let mut out = vec![0, 0, 0, 5, VERSION, 0, 0, 0, 3];
+        for (i, (ty, body)) in replies.iter().enumerate() {
+            put_u32(&mut out, 5 + body.len() as u32);
+            out.push(*ty);
+            put_u32(&mut out, i as u32 + 1);
+            out.extend(body);
+        }
+        let file = dir.join(format!("replies-{}", fs::read_dir(dir).unwrap().count()));
+        fs::write(&file, out).unwrap();
+        let mut c = Command::new("sh");
+        c.args(["-c", if dies { "cat \"$0\"" } else { "cat \"$0\"; cat >/dev/null" }]).arg(file);
+        Session::spawn(c).unwrap()
+    }
+
+    fn st(code: u32) -> (u8, Vec<u8>) {
+        let mut b = Vec::new();
+        put_u32(&mut b, code);
+        put_str(&mut b, b"");
+        put_str(&mut b, b"");
+        (STATUS, b)
+    }
+
+    fn handle() -> (u8, Vec<u8>) {
+        (HANDLE, vec![0, 0, 0, 1, b'h'])
+    }
+
+    #[test]
+    fn hostile_names_are_refused() {
+        let t = tmp("names");
+        let list = |names: &[&str]| {
+            let mut b = Vec::new();
+            put_u32(&mut b, names.len() as u32);
+            for n in names {
+                put_str(&mut b, n.as_bytes());
+                put_str(&mut b, b"long");
+                put_attrs(&mut b, &Attrs::default());
+            }
+            canned(&t, &[handle(), (NAME, b), st(1), st(0)], false).read_dir(Path::new("/d"))
+        };
+        for bad in ["../up", "/etc/x", "a/b", "", "nul\0"] {
+            assert!(list(&["ok", bad]).is_err(), "{bad:?}");
+        }
+        // repeated: a link and then a dir of the same name would write through the link
+        let names: Vec<_> = list(&[".", "..", "a", "..b", "a"]).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["a", "..b"]);
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn failed_close_fails_the_upload() {
+        use crate::vfs::Vfs;
+        let t = tmp("close");
+        let up = |close: u32| {
+            let mut v = Vfs::Sftp(canned(&t, &[handle(), st(0), st(close)], false));
+            let mut w = v.create(Path::new("/f"), 0o644).unwrap();
+            w.write_all(b"data").unwrap();
+            w.finish()
+        };
+        assert!(up(0).is_ok());
+        assert!(up(4).is_err());
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn dead_connection_is_not_a_missing_file() {
+        use crate::vfs::Endpoint;
+        let t = tmp("dead");
+        let look = |s: Session| {
+            let mut h = Host::new("h".into(), None);
+            h.ui = Mutex::new(Some(s));
+            Endpoint::Sftp(h.into()).lookup(Path::new("/f"), false)
+        };
+        assert!(look(canned(&t, &[st(2)], false)).unwrap().is_none());
+        assert!(look(canned(&t, &[st(3)], false)).is_err()); // permission denied
+        assert!(look(canned(&t, &[], true)).is_err());
+        assert!(Endpoint::Local.lookup(&t.join("nope/x"), true).unwrap().is_none());
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn remote_command_needs_its_dir() {
+        let t = tmp("rcmd");
+        fs::write(t.join("keep"), "x").unwrap();
+        let run = |dir: &Path| {
+            let c = Host::new("h".into(), None).remote_cmd(dir, Some("true; rm keep"));
+            let line = c.get_args().last().unwrap().to_os_string();
+            Command::new("sh").arg("-c").arg(line).current_dir(&t).stderr(Stdio::null()).status().unwrap().success()
+        };
+        assert!(!run(&t.join("gone")));
+        assert!(t.join("keep").exists());
+        assert!(run(&t));
+        assert!(!t.join("keep").exists());
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

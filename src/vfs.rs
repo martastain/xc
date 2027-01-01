@@ -8,6 +8,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A file being written. `finish` reports what only shows at the end: outstanding writes and the close, where
+/// a server may say that it couldn't store the file. Dropping instead ignores those errors.
+pub trait Out: Write {
+    fn finish(self: Box<Self>) -> io::Result<()>;
+}
+
+impl Out for File {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Where files live; cheap to clone into job threads, which open their own `Vfs`.
 #[derive(Clone)]
 pub enum Endpoint {
@@ -34,6 +46,14 @@ impl Endpoint {
         match self {
             Endpoint::Local => Vfs::Local.stat(p, follow),
             Endpoint::Sftp(h) => h.with_ui(|s| if follow { s.stat(p) } else { s.lstat(p) }).map(Meta::from),
+        }
+    }
+    /// Like `stat`, but None only if `p` really doesn't exist: a dead connection is an error, not "nothing there".
+    pub fn lookup(&self, p: &Path, follow: bool) -> io::Result<Option<Meta>> {
+        match self.stat(p, follow) {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
+            Err(e) => Err(e),
         }
     }
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
@@ -122,8 +142,8 @@ impl Vfs {
             Vfs::Sftp(s) => Box::new(s.reader(p)?),
         })
     }
-    /// Truncating create. Call `flush()` when done: for sftp that's where write errors surface.
-    pub fn create(&mut self, p: &Path, mode: u32) -> io::Result<Box<dyn Write + '_>> {
+    /// Truncating create. Call `finish()` when done.
+    pub fn create(&mut self, p: &Path, mode: u32) -> io::Result<Box<dyn Out + '_>> {
         Ok(match self {
             Vfs::Local => Box::new(File::create(p)?),
             Vfs::Sftp(s) => Box::new(s.writer(p, mode)?),

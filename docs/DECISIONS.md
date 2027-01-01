@@ -210,3 +210,8 @@ Append-only log. Format: number, date, decision, why.
     the target's directory must be writable. New files are still written in place, and F4 uploads too (51).
     Copying something onto or into itself is checked by inode (local) or resolved path (SFTP), not by the typed path.
     Pipes, sockets and devices are skipped and reported: opening one can block forever.
+56. **SFTP: don't trust names, closes or silence.** A listing with a name that isn't a plain file name fails (it could write
+    outside the target dir), repeated names are dropped. The status of CLOSE counts as part of the upload (rclone backends
+    often store the file only then). Only "not found" means a target doesn't exist; any other error stops F5/F6
+    before the job, since a dead connection used to skip the overwrite question. Remote commands run as
+    `cd <dir> || exit; <cmd>`, so nothing runs in the home dir when the dir is gone.

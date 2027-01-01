@@ -233,7 +233,7 @@ fn copy_data(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, m: &Meta, p: &Progr
         w.write_all(&buf[..n])?;
         p.add(n as u64);
     }
-    w.flush()
+    w.finish()
 }
 
 /// F3/F4: copy one file (symlinks followed) to a local temp file. Returns the source's mode for `store`.
