@@ -4,6 +4,7 @@ use crate::vfs::{Endpoint, Meta, Vfs};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CANCELLED: &str = "cancelled";
 
@@ -28,8 +29,9 @@ pub fn plan(srcs: &[PathBuf], dest: &Path, into_dir: bool, same: bool) -> Result
     Ok(pairs)
 }
 
-fn cancelled() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, CANCELLED)
+/// Not ErrorKind::Interrupted: `io::copy` and friends retry on that, forever.
+pub fn cancelled() -> io::Error {
+    io::Error::other(CANCELLED)
 }
 
 /// Copy or move. Errors don't stop the job: each failure is reported and the rest continues.
@@ -44,10 +46,14 @@ pub fn run(src: &Endpoint, dst: &Endpoint, pairs: &[(PathBuf, PathBuf)], mv: boo
     }
     let mut errs = Vec::new();
     for (s, d) in pairs {
+        if same && sv.inside(s, d) {
+            errs.push(format!("{}: cannot be copied or moved into itself", s.display()));
+            continue;
+        }
         if mv {
             move_one(&mut sv, &mut dv, same, s, d, p, &mut errs)
         } else {
-            copy_rec(&mut sv, s, &mut dv, d, p, &mut errs)
+            copy_rec(&mut sv, s, &mut dv, d, same, p, &mut errs)
         };
         if p.cancelled() {
             errs.retain(|e| !e.ends_with(CANCELLED));
@@ -128,7 +134,7 @@ fn move_one(sv: &mut Vfs, dv: &mut Vfs, same: bool, s: &Path, d: &Path, p: &Prog
     }
     p.total.fetch_add(tree_size(sv, s), Relaxed);
     let before = errs.len();
-    copy_rec(sv, s, dv, d, p, errs);
+    copy_rec(sv, s, dv, d, same, p, errs);
     if errs.len() == before
         && !p.cancelled()
         && let Err(e) = remove(sv, s, p)
@@ -137,7 +143,7 @@ fn move_one(sv: &mut Vfs, dv: &mut Vfs, same: bool, s: &Path, d: &Path, p: &Prog
     }
 }
 
-fn copy_rec(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, p: &Progress, errs: &mut Vec<String>) {
+fn copy_rec(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, same: bool, p: &Progress, errs: &mut Vec<String>) {
     if p.cancelled() {
         return;
     }
@@ -145,19 +151,24 @@ fn copy_rec(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, p: &Progress, errs: 
         let m = sv.stat(s, false)?;
         if m.is_link {
             let target = sv.read_link(s)?;
-            if dv.exists(d) {
-                dv.remove_file(d)?;
+            if !dv.exists(d) {
+                return dv.symlink(&target, d);
             }
-            dv.symlink(&target, d)
+            if same && sv.same_file(s, d) {
+                return Err(same_file());
+            }
+            let t = part_path(d);
+            dv.symlink(&target, &t)?;
+            dv.replace(&t, d)
         } else if m.is_dir {
             dv.ensure_dir(d, m.mode | 0o700)?;
             for (name, _) in sv.read_dir(s)? {
-                copy_rec(sv, &s.join(&name), dv, &d.join(&name), p, errs);
+                copy_rec(sv, &s.join(&name), dv, &d.join(&name), same, p, errs);
             }
             dv.set_meta(d, m.mode, m.mtime)
         } else {
             p.set_current(s.file_name().unwrap_or_default().to_string_lossy());
-            copy_file(sv, s, dv, d, &m, p)
+            copy_file(sv, s, dv, d, same, &m, p)
         }
     })();
     if let Err(e) = r {
@@ -165,18 +176,44 @@ fn copy_rec(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, p: &Progress, errs: 
     }
 }
 
-/// Chunked copy with progress and cancel; keeps mode and mtime; never leaves a partial file.
-fn copy_file(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, m: &Meta, p: &Progress) -> io::Result<()> {
-    match copy_data(sv, s, dv, d, m, p) {
-        Ok(()) => {
-            p.files.fetch_add(1, Relaxed);
-            dv.set_meta(d, m.mode, m.mtime)
-        }
-        Err(e) => {
-            let _ = dv.remove_file(d);
-            Err(e)
-        }
+fn same_file() -> io::Error {
+    io::Error::other("source and target are the same file")
+}
+
+/// Temp name next to `d`, for writing a replacement. Short, so it fits wherever `d`'s own name does.
+fn part_path(d: &Path) -> PathBuf {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    d.with_file_name(format!(".xc-part-{}-{t:x}", std::process::id()))
+}
+
+/// Chunked copy with progress and cancel; keeps mode and mtime; never leaves a partial file. An existing
+/// target is replaced only once the copy is complete, so a failed or cancelled one doesn't cost it.
+fn copy_file(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, same: bool, m: &Meta, p: &Progress) -> io::Result<()> {
+    if m.special {
+        return Err(io::Error::other("skipped (pipe, socket or device)"));
     }
+    let old = match dv.stat(d, true) {
+        Ok(t) if t.is_dir => return Err(io::Error::other("a directory is in the way")),
+        Ok(t) if t.special => return Err(io::Error::other("the target is a pipe, socket or device")),
+        Ok(_) if same && sv.same_file(s, d) => return Err(same_file()),
+        Ok(_) => Some(dv.real(d)?), // a symlink stays, what it points to is replaced
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let out = old.as_deref().map_or(d.to_path_buf(), part_path);
+    if let Err(e) = copy_data(sv, s, dv, &out, m, p) {
+        let _ = dv.remove_file(&out);
+        return Err(e);
+    }
+    if let Some(old) = &old {
+        dv.keep_owner(old, &out); // before the mode: chown drops setuid
+    }
+    let meta = dv.set_meta(&out, m.mode, m.mtime); // the data is fine without it: reported, file kept
+    if let Some(old) = &old {
+        dv.replace(&out, old)?;
+    }
+    p.files.fetch_add(1, Relaxed);
+    meta
 }
 
 fn copy_data(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, m: &Meta, p: &Progress) -> io::Result<()> {
@@ -204,7 +241,7 @@ pub fn fetch(ep: &Endpoint, file: &Path, local: &Path, p: &Progress) -> io::Resu
     let mut v = ep.open()?;
     let m = v.stat(file, true)?;
     p.total.store(m.size, Relaxed);
-    copy_file(&mut v, file, &mut Vfs::Local, local, &Meta { mode: 0o600, ..m }, p)?;
+    copy_file(&mut v, file, &mut Vfs::Local, local, false, &Meta { mode: 0o600, ..m }, p)?;
     Ok(m.mode)
 }
 
@@ -334,7 +371,10 @@ pub fn rename_apply(dir: &Path, pairs: &[(String, String)]) -> Vec<String> {
         let r = if dest.symlink_metadata().is_ok() { Err(io::Error::from(io::ErrorKind::AlreadyExists)) } else { std::fs::rename(&t, &dest) };
         if let Err(e) = r {
             errs.push(format!("{o} → {n}: {e}"));
-            if let Err(e) = std::fs::rename(&t, dir.join(o)) {
+            // its old name may be another renamed file's new one by now
+            let back = dir.join(o);
+            let r = if back.symlink_metadata().is_ok() { Err(io::Error::from(io::ErrorKind::AlreadyExists)) } else { std::fs::rename(&t, back) };
+            if let Err(e) = r {
                 errs.push(format!("{o} left as {}: {e}", t.display()));
             }
         }
@@ -373,6 +413,17 @@ mod tests {
         assert!(rename_plan(&t, &old, "a\n\nc").unwrap_err().contains("bad name"));
         assert!(rename_plan(&t, &old, "other\nb\nc").unwrap_err().contains("exists"));
         assert!(rename_plan(&t, &old, "a\nb\nc\n\n").unwrap().is_empty());
+        // b can't get its new name, and a has taken its old one: nothing may be overwritten
+        let u = tmp("bulk-back");
+        fs::write(u.join("a"), "a").unwrap();
+        fs::write(u.join("b"), "b").unwrap();
+        let pairs = rename_plan(&u, &old[..2], &format!("b\n{}", "x".repeat(300))).unwrap();
+        let errs = rename_apply(&u, &pairs);
+        assert!(errs.iter().any(|e| e.contains("left as")), "{errs:?}");
+        let mut left: Vec<String> = fs::read_dir(&u).unwrap().map(|e| fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["a", "b"]);
+        fs::remove_dir_all(&u).unwrap();
         // swap a<->b, rename c, trailing newline from the editor
         let pairs = rename_plan(&t, &old, "b\na\nd\n").unwrap();
         assert_eq!(pairs.len(), 3);
@@ -394,6 +445,84 @@ mod tests {
         assert!(lplan(&[a.clone(), b.clone()], &t.join("nope")).is_err());
         assert!(lplan(std::slice::from_ref(&a), &a.join("sub")).is_err());
         assert!(lplan(std::slice::from_ref(&t), &a).is_err());
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    fn local(s: &Path, d: &Path, mv: bool) -> Vec<String> {
+        run(&Endpoint::Local, &Endpoint::Local, &[(s.to_path_buf(), d.to_path_buf())], mv, &Progress::default())
+    }
+
+    #[test]
+    fn failed_overwrite_keeps_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("keep");
+        let (s, d) = (t.join("s"), t.join("d"));
+        fs::write(&s, "new").unwrap();
+        fs::write(&d, "old").unwrap();
+        // cancelled
+        let p = Progress::default();
+        p.cancel.store(true, Relaxed);
+        let m = Vfs::Local.stat(&s, false).unwrap();
+        assert!(copy_file(&mut Vfs::Local, &s, &mut Vfs::Local, &d, true, &m, &p).is_err());
+        assert_eq!((fs::read(&d).unwrap(), names(&t)), (b"old".to_vec(), vec!["d".to_string(), "s".into()]));
+        // unreadable source (root reads everything)
+        fs::set_permissions(&s, fs::Permissions::from_mode(0)).unwrap();
+        if fs::File::open(&s).is_err() {
+            assert_eq!(local(&s, &d, false).len(), 1);
+            assert_eq!((fs::read(&d).unwrap(), names(&t).len()), (b"old".to_vec(), 2));
+        }
+        // a read-only target is replaced, as confirmed
+        fs::set_permissions(&s, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(local(&s, &d, false).is_empty());
+        assert_eq!(fs::read(&d).unwrap(), b"new");
+        // through a symlink: the link stays, its target changes
+        fs::write(&s, "newer").unwrap();
+        symlink("d", t.join("l")).unwrap();
+        assert!(local(&s, &t.join("l"), false).is_empty());
+        assert_eq!((fs::read(&d).unwrap(), fs::read_link(t.join("l")).unwrap()), (b"newer".to_vec(), PathBuf::from("d")));
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn onto_or_into_itself_is_refused() {
+        let t = tmp("itself");
+        fs::create_dir_all(t.join("dir/sub")).unwrap();
+        fs::write(t.join("dir/f"), "data").unwrap();
+        symlink("dir", t.join("alias")).unwrap(); // the same dir under another path
+        symlink("dir/f", t.join("to-f")).unwrap();
+        for (s, d) in [("dir/f", "alias/f"), ("dir/f", "to-f"), ("to-f", "dir/f"), ("dir", "alias/sub/dir"), ("dir", "alias/new/dir")] {
+            let errs = local(&t.join(s), &t.join(d), false);
+            assert!(errs.len() == 1 && errs[0].contains("itself") | errs[0].contains("same file"), "{s} -> {d}: {errs:?}");
+            assert_eq!(fs::read(t.join("dir/f")).unwrap(), b"data");
+        }
+        // a move that has to copy must not delete the only copy afterwards
+        let (mut a, mut b, mut errs) = (Vfs::Local, Vfs::Local, Vec::new());
+        copy_rec(&mut a, &t.join("dir/f"), &mut b, &t.join("alias/f"), true, &Progress::default(), &mut errs);
+        assert_eq!(errs.len(), 1);
+        assert!(!local(&t.join("dir"), &t.join("alias/sub/dir"), true).is_empty());
+        assert_eq!((names(&t.join("dir")), names(&t.join("dir/sub")).len()), (vec!["f".to_string(), "sub".into()], 0));
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn special_files_are_skipped() {
+        let t = tmp("fifo");
+        fs::create_dir(t.join("s")).unwrap();
+        fs::write(t.join("s/f"), "x").unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(t.join("s/pipe")).status().unwrap().success());
+        let errs = local(&t.join("s"), &t.join("d"), false); // would hang
+        assert!(errs.len() == 1 && errs[0].contains("pipe"), "{errs:?}");
+        assert_eq!(names(&t.join("d")), ["f"]);
+        // never replace a device or pipe with a file
+        assert_eq!(local(&t.join("s/f"), &t.join("s/pipe"), false).len(), 1);
+        assert!(Vfs::Local.stat(&t.join("s/pipe"), false).unwrap().special);
         fs::remove_dir_all(&t).unwrap();
     }
 
@@ -419,6 +548,14 @@ mod tests {
         // SFTP v3 carries whole seconds
         let secs = |p: PathBuf| fs::metadata(p).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         assert_eq!(secs(dst.join("sub/f")), secs(src.join("sub/f")));
+
+        // overwrite: the new content arrives, no temp file stays behind
+        fs::write(dst.join("sub/f"), "old").unwrap();
+        let e = run(src_ep, dst_ep, &[(src.clone(), dst.clone())], false, &p);
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(fs::read_to_string(dst.join("sub/f")).unwrap(), "hello");
+        assert_eq!(names(&dst.join("sub")), ["f"]);
+        assert_eq!(names(&dst).len(), 1 + links as usize);
 
         let moved = t.join("moved");
         fs::create_dir(&moved).unwrap();

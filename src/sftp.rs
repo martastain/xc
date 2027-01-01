@@ -58,6 +58,10 @@ impl Attrs {
     pub fn is_link(&self) -> bool {
         self.perm.is_some_and(|p| p & 0o170000 == 0o120000)
     }
+    /// Pipe, socket or device. Servers that send no type bits get the benefit of the doubt.
+    pub fn is_special(&self) -> bool {
+        self.perm.is_some_and(|p| !matches!(p & 0o170000, 0 | 0o040000 | 0o100000 | 0o120000))
+    }
     pub fn mode(&self) -> u32 {
         self.perm.unwrap_or(0o644) & 0o7777
     }
@@ -180,7 +184,7 @@ pub struct Session {
     r: BufReader<ChildStdout>,
     next: u32,
     stash: HashMap<u32, (u8, Vec<u8>)>, // responses that arrived for other request ids
-    posix_rename: bool,
+    pub posix_rename: bool,
     dead: bool, // a reply timed out: the stream is out of step, refuse further use
     timeout: Duration,
 }

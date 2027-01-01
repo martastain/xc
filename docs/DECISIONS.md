@@ -202,3 +202,11 @@ Append-only log. Format: number, date, decision, why.
     queues an event per write. Handling one per tick and reloading the remote panel each time kept its spinner going
     long after the download, with listing threads piling up. Remote panels reload when a job ends or on Ctrl-R.
     Listing results are matched by an app-wide generation number, so Ctrl-U during a load doesn't lose them.
+
+## After 1.0.0 (2027-01-01)
+55. **An existing target is replaced by rename, once the copy is complete.** F5/F6 write to `.xc-part-<pid>-<time>` next
+    to it, so a failed or cancelled overwrite no longer costs the old file. A symlink target stays a link and the file
+    behind it is replaced. Locally the old owner is kept when permitted; hard links to the old file keep the old content, and
+    the target's directory must be writable. New files are still written in place, and F4 uploads too (51).
+    Copying something onto or into itself is checked by inode (local) or resolved path (SFTP), not by the typed path.
+    Pipes, sockets and devices are skipped and reported: opening one can block forever.

@@ -3,7 +3,7 @@ use crate::sftp::{Host, Session};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,6 +60,7 @@ impl Endpoint {
 pub struct Meta {
     pub is_dir: bool,
     pub is_link: bool,
+    pub special: bool, // pipe, socket or device: opening one can block forever
     pub size: u64,
     pub mode: u32,
     pub mtime: SystemTime,
@@ -67,7 +68,7 @@ pub struct Meta {
 
 impl From<crate::sftp::Attrs> for Meta {
     fn from(a: crate::sftp::Attrs) -> Meta {
-        Meta { is_dir: a.is_dir(), is_link: a.is_link(), size: a.size.unwrap_or(0), mode: a.mode(), mtime: a.mtime() }
+        Meta { is_dir: a.is_dir(), is_link: a.is_link(), special: a.is_special(), size: a.size.unwrap_or(0), mode: a.mode(), mtime: a.mtime() }
     }
 }
 
@@ -76,6 +77,7 @@ impl From<fs::Metadata> for Meta {
         Meta {
             is_dir: m.is_dir(),
             is_link: m.file_type().is_symlink(),
+            special: !(m.is_file() || m.is_dir() || m.file_type().is_symlink()),
             size: m.len(),
             mode: m.permissions().mode() & 0o7777,
             mtime: m.modified().unwrap_or(UNIX_EPOCH),
@@ -156,6 +158,63 @@ impl Vfs {
             Vfs::Local => fs::rename(from, to),
             Vfs::Sftp(s) => s.rename(from, to),
         }
+    }
+    /// `p` with symlinks resolved.
+    pub fn real(&mut self, p: &Path) -> io::Result<PathBuf> {
+        match self {
+            Vfs::Local => fs::canonicalize(p),
+            Vfs::Sftp(s) => s.realpath(p),
+        }
+    }
+    /// Would writing to `d` hit `s` itself? Also when the paths differ: symlinks and, locally, hard links
+    /// and bind mounts.
+    pub fn same_file(&mut self, s: &Path, d: &Path) -> bool {
+        // (the entry itself, what it points to)
+        fn same<T: PartialEq>(s: (Option<T>, Option<T>), d: (Option<T>, Option<T>)) -> bool {
+            (s.0.is_some() && (s.0 == d.0 || s.0 == d.1)) || (s.1.is_some() && s.1 == d.0)
+        }
+        match self {
+            Vfs::Local => {
+                let id = |m: io::Result<fs::Metadata>| m.ok().map(|m| (m.dev(), m.ino()));
+                let ids = |p: &Path| (id(fs::symlink_metadata(p)), id(fs::metadata(p)));
+                same(ids(s), ids(d))
+            }
+            Vfs::Sftp(v) => {
+                let mut ids = |p: &Path| {
+                    let dir = p.parent().and_then(|d| v.realpath(d).ok());
+                    (dir.zip(p.file_name()).map(|(d, n)| d.join(n)), v.realpath(p).ok())
+                };
+                same(ids(s), ids(d))
+            }
+        }
+    }
+    /// Is `d` (which may not exist yet) the directory `s` or somewhere below it, symlinks resolved?
+    pub fn inside(&mut self, s: &Path, d: &Path) -> bool {
+        if !self.stat(s, false).is_ok_and(|m| m.is_dir) {
+            return false;
+        }
+        let (Ok(rs), Some(rd)) = (self.real(s), d.ancestors().find_map(|a| self.real(a).ok())) else { return false };
+        // same_file: bind mounts
+        rd.starts_with(&rs) || (matches!(self, Vfs::Local) && rd.ancestors().any(|a| self.same_file(&rs, a)))
+    }
+    /// Give `new` the owner of `old`, if we may. Local only: SFTP hides who may.
+    pub fn keep_owner(&mut self, old: &Path, new: &Path) {
+        if let Vfs::Local = self
+            && let Ok(m) = fs::metadata(old)
+        {
+            let _ = std::os::unix::fs::chown(new, Some(m.uid()), Some(m.gid()));
+        }
+    }
+    /// Put the finished `tmp` in place of `to`. On error `tmp` is gone, unless it's the only copy left.
+    pub fn replace(&mut self, tmp: &Path, to: &Path) -> io::Result<()> {
+        let Err(e) = self.rename(tmp, to) else { return Ok(()) };
+        // plain SFTP v3 rename refuses an existing target
+        let r = if matches!(self, Vfs::Sftp(s) if !s.posix_rename) { self.remove_file(to) } else { Err(e) };
+        if let Err(e) = r {
+            let _ = self.remove_file(tmp);
+            return Err(e);
+        }
+        self.rename(tmp, to).map_err(|e| io::Error::other(format!("{e}; the new file is complete, but left as {}", tmp.display())))
     }
     pub fn set_meta(&mut self, p: &Path, mode: u32, mtime: SystemTime) -> io::Result<()> {
         match self {
