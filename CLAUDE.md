@@ -35,14 +35,16 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
 - `src/jobs.rs` — background jobs: thread + atomic progress + done channel.
 - `src/archive.rs` — archive detect/index/list/extract/pack (untrusted input!).
 - `src/preview.rs` — quick view; async `bat` highlighting + ANSI parser, hex dump.
-- `src/sftp.rs` — own SFTP v3 client over `ssh -s` (or `rclone serve sftp --stdio` for rclone remotes), ControlMaster per host, `parse_remote`.
+- `src/sftp/` — own SFTP v3 client over `ssh -s` (or `rclone serve sftp --stdio` for rclone remotes): `wire.rs` packets,
+  `session.rs` requests and fs calls, `stream.rs` pipelined file reader/writer, `host.rs` ControlMaster per host, rclone,
+  `parse_remote`; `testing.rs` canned server replies for tests.
 - `src/menu.rs` — F9 menu definitions, ~/.ssh/config host list, user menu macros.
 - `src/input.rs` — `TextInput`: single-line editing shared by the command line and dialog fields.
 - `src/form.rs` — multi-field dialogs (chmod/chown/links): items, focus, chmod octal↔checkbox sync.
 - `src/vfs.rs` — `Endpoint` (Local | Sftp host) and `Vfs` (Local | Sftp session) for the copy engine.
 - Tests: the ssh test in ops.rs runs only if `ssh -o BatchMode=yes localhost` works.
   The rclone test runs if `rclone` is installed (serves a local dir, no config needed).
-  The protocol tests in sftp.rs need `/usr/lib/openssh/sftp-server`. Tests that can't run skip and count as passed.
+  The protocol tests in sftp/session.rs need `/usr/lib/openssh/sftp-server`. Tests that can't run skip and count as passed.
 
 ## Conventions
 - mc keybindings win; Esc+key == Alt+key. Don't steal mc keys for new features.
