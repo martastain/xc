@@ -83,7 +83,8 @@ pub fn open_with(var: &str, fallback: &str, file: &Path, dir: &Path) {
 pub fn is_program(file: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 4];
-    std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut head)).is_ok_and(|_| head == *b"\x7fELF" || head.starts_with(b"#!"))
+    // is_file: opening a pipe would block
+    file.is_file() && std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut head)).is_ok_and(|_| head == *b"\x7fELF" || head.starts_with(b"#!"))
 }
 
 pub fn has_display() -> bool {
@@ -107,8 +108,8 @@ pub fn open_detached(file: &Path, dir: &Path) {
 /// (bash, zsh and fish; other shells just run and the panel stays put).
 pub fn subshell(dir: &Path) -> Option<PathBuf> {
     let sh = shell();
-    let tmp = env::temp_dir().join(format!("xc-{}", std::process::id()));
-    fs::create_dir_all(&tmp).ok()?;
+    let private = crate::TmpDir::new().ok()?; // the shell runs what's in here
+    let tmp = &private.0;
     let cwdf = tmp.join("cwd");
     let q = format!("'{}'", cwdf.display()); // shortcut: assumes TMPDIR has no single quote
     let mut cmd = Command::new(&sh);
@@ -139,7 +140,7 @@ pub fn subshell(dir: &Path) -> Option<PathBuf> {
                 ),
             )
             .ok()?;
-            cmd.env("ZDOTDIR", &tmp).env("XC_ZDOTDIR", user);
+            cmd.env("ZDOTDIR", tmp).env("XC_ZDOTDIR", user);
         }
         "fish" => {
             cmd.arg("-C").arg(format!("function __xc_cwd --on-event fish_exit; pwd > {q}; end"));
@@ -147,9 +148,7 @@ pub fn subshell(dir: &Path) -> Option<PathBuf> {
         _ => {}
     }
     let _ = cmd.status();
-    let out = fs::read_to_string(&cwdf).ok().map(|s| PathBuf::from(s.trim_end_matches('\n')));
-    let _ = fs::remove_dir_all(&tmp);
-    out
+    fs::read_to_string(&cwdf).ok().map(|s| PathBuf::from(s.trim_end_matches('\n')))
 }
 
 #[cfg(test)]

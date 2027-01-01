@@ -1319,13 +1319,16 @@ impl App {
         if old.is_empty() {
             return;
         }
-        let file = env::temp_dir().join(format!("xc-rename-{}.txt", std::process::id()));
+        let tmp = match TmpDir::new() {
+            Ok(t) => t,
+            Err(e) => return self.mode = Mode::Message(format!("temp dir: {e}")),
+        };
+        let file = tmp.0.join("names.txt");
         if let Err(e) = fs::write(&file, old.join("\n") + "\n") {
             return self.mode = Mode::Message(format!("{}: {e}", file.display()));
         }
         shell::suspend(term, || shell::open_with("EDITOR", "vi", &file, &dir));
         let edited = fs::read_to_string(&file);
-        let _ = fs::remove_file(&file);
         let pairs = match edited.map_err(|e| e.to_string()).and_then(|t| ops::rename_plan(&dir, &old, &t)) {
             Ok(p) if p.is_empty() => return,
             Ok(p) => p,

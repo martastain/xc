@@ -689,14 +689,14 @@ impl Host {
         let mut c = self.ssh();
         c.args(["-o", "ControlMaster=yes", "-o", "ControlPersist=10m", "-N", "-f"]);
         // -f leaves a daemon holding our stderr; a pipe would never hit EOF, so use a file
-        let errf = std::env::temp_dir().join(format!("xc-ssh-{}.err", std::process::id()));
+        let tmp = crate::TmpDir::new()?;
+        let errf = tmp.0.join("err");
         if batch {
             c.args(["-o", "BatchMode=yes"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(&errf)?);
         }
         c.arg("--").arg(&self.dest);
         let ok = c.status()?.success();
         let err = std::fs::read_to_string(&errf).unwrap_or_default();
-        let _ = std::fs::remove_file(&errf);
         if ok {
             Ok(())
         } else {
