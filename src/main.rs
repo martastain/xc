@@ -111,6 +111,10 @@ pub struct App {
     hosts: HashMap<String, Arc<Host>>,
     load_tx: mpsc::Sender<Load>,
     load_rx: mpsc::Receiver<Load>,
+    fetch_tx: mpsc::Sender<Fetched>,
+    fetch_rx: mpsc::Receiver<Fetched>,
+    fetched: Vec<Fetched>,
+    waiting: Option<String>, // F3/F4 job (title) whose file opens as soon as it's there; any key or click clears it
     notices: Vec<String>,
     history: Vec<String>,
     hist: usize,
@@ -131,6 +135,7 @@ fn main() -> std::io::Result<()> {
     let (ix_tx, ix_rx) = mpsc::channel();
     let (bat_tx, bat_rx) = mpsc::channel();
     let (load_tx, load_rx) = mpsc::channel();
+    let (fetch_tx, fetch_rx) = mpsc::channel();
     let mut app = App {
         panels: [Panel::new(cwd.clone()), Panel::new(cwd)],
         active: 0,
@@ -153,6 +158,10 @@ fn main() -> std::io::Result<()> {
         hosts: HashMap::new(),
         load_tx,
         load_rx,
+        fetch_tx,
+        fetch_rx,
+        fetched: Vec::new(),
+        waiting: None,
         notices: Vec::new(),
         history: Vec::new(),
         hist: 0,
@@ -187,7 +196,11 @@ fn main() -> std::io::Result<()> {
         term.draw(|f| ui::draw(f, &mut app))?;
         // handle everything queued before redrawing: mouse motion arrives in floods
         // faster ticks while a panel loads, so the spinner turns
-        let mut wait = Duration::from_millis(if app.panels.iter().any(|p| p.loading.is_some()) { 100 } else { 250 });
+        let mut wait = Duration::from_millis(match &app.waiting {
+            Some(_) => 30, // small files should open at once
+            None if app.panels.iter().any(|p| p.loading.is_some()) => 100,
+            None => 250,
+        });
         while event::poll(wait)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k, &mut term),
@@ -205,9 +218,17 @@ fn main() -> std::io::Result<()> {
             app.reload_all();
         }
         app.background();
+        if !app.quit {
+            app.open_fetched(&mut term);
+        }
     }
     shell::mouse(false);
     ratatui::restore();
+    // jobs cancelled by quitting report here, e.g. where an edit that wasn't uploaded is kept
+    if let Mode::Message(m) = &app.mode {
+        eprintln!("{m}");
+    }
+    app.notices.iter().for_each(|n| eprintln!("{n}"));
     save_state(&app);
     Ok(())
 }
@@ -471,6 +492,65 @@ impl App {
         }
     }
 
+    /// F3/F4 on a file that isn't local: a job runs `get` to put it in a temp dir, then `open_fetched`
+    /// opens it. `get` returns what F4 needs to upload it again.
+    fn fetch(&mut self, title: String, name: &std::ffi::OsStr, get: impl FnOnce(&Path, &jobs::Progress) -> Result<Option<(Endpoint, PathBuf, u32)>, String> + Send + 'static) {
+        self.waiting = Some(title.clone());
+        if self.jobs.list.iter().any(|j| j.title == title) {
+            return; // pressed again while it's on the way
+        }
+        let tmp = match TmpDir::new() {
+            Ok(t) => t,
+            Err(e) => return self.mode = Mode::Message(format!("temp dir: {e}")),
+        };
+        let (tx, local) = (self.fetch_tx.clone(), tmp.0.join(name));
+        self.jobs.spawn(title.clone(), move |p| match get(&local, p) {
+            Ok(upload) => {
+                let _ = tx.send(Fetched { title, tmp, local, upload });
+                Vec::new()
+            }
+            Err(e) => vec![e],
+        });
+    }
+
+    /// Open fetched files: at once if the user is still waiting for it, else ask first.
+    fn open_fetched(&mut self, term: &mut DefaultTerminal) {
+        self.fetched.extend(self.fetch_rx.try_iter());
+        if self.fetched.is_empty() || !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let f = self.fetched.remove(0);
+        if self.waiting.as_ref() != Some(&f.title) {
+            let msg = format!("{}: ready. Open it now?", f.title);
+            let go = move |app: &mut App| {
+                app.waiting = Some(f.title.clone());
+                app.fetched.insert(0, f);
+            };
+            return self.mode = Mode::Confirm { yes: true, msg, act: Act::Then(Box::new(go)) };
+        }
+        self.waiting = None;
+        let Fetched { tmp, local, upload, .. } = f;
+        let mtime = || fs::metadata(&local).and_then(|m| m.modified());
+        let before = mtime().ok();
+        let (var, fb) = viewer(upload.is_some());
+        shell::suspend(term, || shell::open_with(var, fb, &local, &tmp.0));
+        let Some((ep, file, mode)) = upload else { return };
+        match mtime() {
+            Err(e) => return self.mode = Mode::Message(format!("{}: {e}", local.display())),
+            Ok(t) if Some(t) == before => return,
+            Ok(_) => {}
+        }
+        // the only copy of the user's edit: it goes away only once the upload succeeded
+        let dir = tmp.keep();
+        self.jobs.spawn(upload_title(&ep, &file), move |p| match ops::store(&ep, &local, &file, mode, p) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(dir);
+                Vec::new()
+            }
+            Err(e) => vec![not_uploaded(&e, &local)],
+        });
+    }
+
     /// Cached index if the archive hasn't changed since, otherwise start reading it.
     pub fn index(&mut self, path: &Path) -> Option<Arc<Index>> {
         let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -514,6 +594,7 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent, term: &mut DefaultTerminal) {
+        self.waiting = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.key_normal(k, term),
             Mode::Message(_) => {}
@@ -830,35 +911,35 @@ impl App {
                 if e.is_dir {
                     return self.open(term);
                 }
-                // -c: paint from the top, else less bottom-aligns short files
-                let pager = if preview::bat_available() { "bat --style=plain --paging=always --pager='less -Rc'" } else { "less -c" };
-                let (var, fb) = if n == 3 { ("PAGER", pager) } else { ("EDITOR", "vi") };
+                let verb = if n == 3 { "View" } else { "Edit" };
                 let (file, dir) = (p.loc.child(&e.os), p.loc.shell_dir());
                 match &p.loc {
-                    Loc::Local(_) => shell::suspend(term, || shell::open_with(var, fb, &file, &dir)),
-                    Loc::Sftp(h, _) => {
-                        let h = h.clone();
-                        if let Err(e) = remote_open(term, &h, &file, var, fb, n == 4) {
-                            self.mode = Mode::Message(format!("{}: {e}", file.display()));
-                        }
+                    Loc::Local(_) => {
+                        let (var, fb) = viewer(n == 4);
+                        shell::suspend(term, || shell::open_with(var, fb, &file, &dir));
+                        self.reload_all();
                     }
-                    Loc::Archive(..) if n == 4 => return self.read_only(),
+                    Loc::Sftp(h, _) => {
+                        let ep = Endpoint::Sftp(h.clone());
+                        // F4 twice in a row: the first edit may still be on its way up
+                        if self.jobs.list.iter().any(|j| j.title == upload_title(&ep, &file)) {
+                            return self.mode = Mode::Message("your last edit of this file is still uploading".into());
+                        }
+                        let title = format!("{verb} {}:{}", h.label(), file.display());
+                        self.fetch(title, &e.os.clone(), move |local, p| match ops::fetch(&ep, &file, local, p) {
+                            Ok(mode) => Ok((n == 4).then_some((ep, file, mode))),
+                            Err(e) => Err(e.to_string()),
+                        });
+                    }
+                    Loc::Archive(..) if n == 4 => self.read_only(),
                     Loc::Archive(ix, _) => {
-                        // shortcut: extracts synchronously (blocks on huge tar.gz); fine for viewing
-                        let tmp = env::temp_dir().join(format!("xc-view-{}", std::process::id()));
-                        let out = tmp.join(file.file_name().unwrap_or_default());
-                        let _ = fs::create_dir_all(&tmp);
-                        let errs = archive::extract(ix, &[(file, out.clone())], &jobs::Progress::default());
-                        if errs.is_empty() {
-                            shell::suspend(term, || shell::open_with(var, fb, &out, &dir));
-                        }
-                        let _ = fs::remove_dir_all(&tmp);
-                        if !errs.is_empty() {
-                            self.mode = Mode::Message(errs.join("\n"));
-                        }
+                        let (ix, title) = (ix.clone(), format!("{verb} {}", ix.path.join(&file).display()));
+                        self.fetch(title, &e.os.clone(), move |local, p| {
+                            let errs = archive::extract(&ix, &[(file, local.to_path_buf())], p);
+                            if errs.is_empty() { Ok(None) } else { Err(errs.join("\n")) }
+                        });
                     }
                 }
-                self.reload_all();
             }
             5 | 6 if other_arc || (n == 6 && in_arc) => self.read_only(),
             7 | 8 if in_arc => self.read_only(),
@@ -1058,6 +1139,9 @@ impl App {
     /// Mouse, panels only: click = cursor (double-click = Enter), right-click/drag = mark (mc),
     /// wheel = move, header click = sort (again = reverse). Shift+drag still selects text in most terminals.
     fn mouse(&mut self, m: MouseEvent, term: &mut DefaultTerminal) {
+        if matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            self.waiting = None;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return self.mouse_dialog(m, term);
         }
@@ -1452,34 +1536,24 @@ impl App {
 
 }
 
-/// F3/F4 on a remote file: download to temp, open locally, upload back if F4 changed it.
-/// shortcut: synchronous transfer on the UI thread; fine for the text files people view/edit.
-fn remote_open(term: &mut DefaultTerminal, h: &Host, file: &Path, var: &str, fb: &str, edit: bool) -> std::io::Result<()> {
-    use std::io::{Read, Write};
-    let tmp = TmpDir::new()?;
-    let local = tmp.0.join(file.file_name().unwrap_or_default());
-    let mode = h.with_ui(|s| {
-        let mut data = Vec::new();
-        s.reader(file)?.read_to_end(&mut data)?;
-        fs::write(&local, &data)?;
-        Ok(s.stat(file)?.mode())
-    })?;
-    let before = fs::metadata(&local)?.modified()?;
-    shell::suspend(term, || shell::open_with(var, fb, &local, &tmp.0));
-    if edit && fs::metadata(&local)?.modified()? != before {
-        // the only copy of the user's edit: it goes away only once the upload succeeded
-        let dir = tmp.keep();
-        let up = fs::read(&local).and_then(|data| {
-            h.with_ui(|s| {
-                let mut w = s.writer(file, mode)?;
-                w.write_all(&data)?;
-                w.flush()
-            })
-        });
-        up.map_err(|e| std::io::Error::new(e.kind(), not_uploaded(&e, &local)))?;
-        let _ = fs::remove_dir_all(dir);
-    }
-    Ok(())
+/// A remote or archived file copied to a temp dir by a job, ready for F3/F4.
+struct Fetched {
+    title: String, // of the job that fetched it
+    tmp: TmpDir,
+    local: PathBuf,
+    upload: Option<(Endpoint, PathBuf, u32)>, // F4: where the edited file goes back, and its mode
+}
+
+/// Pager or editor for F3/F4: environment variable and fallback command.
+fn viewer(edit: bool) -> (&'static str, &'static str) {
+    // -c: paint from the top, else less bottom-aligns short files
+    let pager = if preview::bat_available() { "bat --style=plain --paging=always --pager='less -Rc'" } else { "less -c" };
+    if edit { ("EDITOR", "vi") } else { ("PAGER", pager) }
+}
+
+fn upload_title(ep: &Endpoint, file: &Path) -> String {
+    let host = if let Endpoint::Sftp(h) = ep { h.label() } else { String::new() };
+    format!("Upload {host}:{}", file.display())
 }
 
 fn not_uploaded(e: &std::io::Error, local: &Path) -> String {

@@ -180,3 +180,11 @@ Append-only log. Format: number, date, decision, why.
     runner (free for public repos), so no cross toolchain for the bundled C libraries. Each architecture builds
     in a matrix job; one release job then publishes both, so a failed build releases nothing. `check.yml` runs on
     both too, to catch ARM breakage before main moves. `install.sh` picks the binary by `uname -m`.
+
+50. **F3/F4 on remote and archived files fetch in a job, then open.** The job uses its own sftp session, so
+    browsing that host goes on. The file opens by itself only if no key or click came since F3/F4; otherwise xc asks,
+    so the pager never takes over the screen mid-typing. Each file gets its own 0700 temp dir, removed when done.
+51. **F4 uploads in place, and keeps the edit until the upload succeeded.** On failure or cancel the error shows
+    where the edited copy is (after quitting: on stderr). Not temp file + rename: that would change the owner and
+    break hard links without SFTP telling us. So a cut upload can leave the remote file incomplete, with the
+    full version kept locally. F3/F4 on a file whose upload is still running is refused.

@@ -143,26 +143,7 @@ fn copy_rec(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, p: &Progress, errs: 
 
 /// Chunked copy with progress and cancel; keeps mode and mtime; never leaves a partial file.
 fn copy_file(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, m: &Meta, p: &Progress) -> io::Result<()> {
-    let res = (|| {
-        let mut r = sv.open_read(s)?;
-        let mut w = dv.create(d, m.mode)?;
-        let mut buf = vec![0; (m.size as usize + 1).min(256 * 1024)];
-        loop {
-            if p.cancelled() {
-                return Err(cancelled());
-            }
-            let n = match r.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted && !p.cancelled() => continue,
-                Err(e) => return Err(e),
-            };
-            w.write_all(&buf[..n])?;
-            p.add(n as u64);
-        }
-        w.flush()
-    })();
-    match res {
+    match copy_data(sv, s, dv, d, m, p) {
         Ok(()) => {
             p.files.fetch_add(1, Relaxed);
             dv.set_meta(d, m.mode, m.mtime)
@@ -172,6 +153,47 @@ fn copy_file(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, m: &Meta, p: &Progr
             Err(e)
         }
     }
+}
+
+fn copy_data(sv: &mut Vfs, s: &Path, dv: &mut Vfs, d: &Path, m: &Meta, p: &Progress) -> io::Result<()> {
+    let mut r = sv.open_read(s)?;
+    let mut w = dv.create(d, m.mode)?;
+    let mut buf = vec![0; (m.size as usize + 1).min(256 * 1024)];
+    loop {
+        if p.cancelled() {
+            return Err(cancelled());
+        }
+        let n = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && !p.cancelled() => continue,
+            Err(e) => return Err(e),
+        };
+        w.write_all(&buf[..n])?;
+        p.add(n as u64);
+    }
+    w.flush()
+}
+
+/// F3/F4: copy one file (symlinks followed) to a local temp file. Returns the source's mode for `store`.
+pub fn fetch(ep: &Endpoint, file: &Path, local: &Path, p: &Progress) -> io::Result<u32> {
+    let mut v = ep.open()?;
+    let m = v.stat(file, true)?;
+    p.total.store(m.size, Relaxed);
+    copy_file(&mut v, file, &mut Vfs::Local, local, &Meta { mode: 0o600, ..m }, p)?;
+    Ok(m.mode)
+}
+
+/// F4: write the edited file back in place, so owner, hard links and symlinks survive. On error the
+/// target may be incomplete: the caller must keep `local`.
+pub fn store(ep: &Endpoint, local: &Path, file: &Path, mode: u32, p: &Progress) -> io::Result<()> {
+    let mut v = ep.open()?;
+    let m = Vfs::Local.stat(local, true)?;
+    p.total.store(m.size, Relaxed);
+    if p.cancelled() {
+        return Err(cancelled()); // before `create` truncates the target
+    }
+    copy_data(&mut Vfs::Local, local, &mut v, file, &Meta { mode, ..m }, p)
 }
 
 /// Recursive delete that counts files and honours cancel. Doesn't follow symlinks.
@@ -424,6 +446,30 @@ mod tests {
         let remote = Endpoint::Sftp(std::sync::Arc::new(crate::sftp::Host::rclone("/".into())));
         tree_ops(&Endpoint::Local, &remote, "rc-up", false);
         tree_ops(&remote, &Endpoint::Local, "rc-down", false);
+    }
+
+    #[test]
+    fn fetch_and_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("fetch");
+        let (real, link, local) = (t.join("real"), t.join("link"), t.join("local"));
+        fs::write(&real, "one").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let mode = fetch(&Endpoint::Local, &link, &local, &Progress::default()).unwrap();
+        assert_eq!((mode, fs::read(&local).unwrap()), (0o640, b"one".to_vec()));
+        assert_eq!(fs::metadata(&local).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::write(&local, "edited").unwrap();
+        store(&Endpoint::Local, &local, &link, mode, &Progress::default()).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(&real).unwrap(), b"edited");
+        // cancelled before it started: both files stay as they were
+        fs::write(&local, "again").unwrap();
+        let p = Progress::default();
+        p.cancel.store(true, Relaxed);
+        assert!(store(&Endpoint::Local, &local, &link, mode, &p).is_err());
+        assert_eq!((fs::read(&local).unwrap(), fs::read(&real).unwrap()), (b"again".to_vec(), b"edited".to_vec()));
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]
