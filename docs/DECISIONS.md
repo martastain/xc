@@ -192,3 +192,6 @@ Append-only log. Format: number, date, decision, why.
     and is dropped if the panel has left the dir. Unreadable dirs are reported instead of silently counting as 0.
     The walk uses the attributes the listing already returns instead of a stat per file, which over SFTP was a
     round trip each.
+
+53. **1.0.0: milestones closed, features move to GitHub issues.** All five milestones are done and xc is in daily
+    use. Dir compare is issue #1, theming (not only Catppuccin flavors) issue #2. Configurable keys are dropped.

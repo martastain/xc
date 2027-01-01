@@ -10,9 +10,9 @@ Two-panel TUI file manager: Midnight Commander UX + a few yazi/oil features. Rus
   zsh doesn't word-split variables).
 
 ## Docs to keep current
-- `PLAN.md` — milestones and key map (what's done ✅).
+- `PLAN.md` — design, key map, what we don't do. New features live in GitHub issues, not in milestones.
 - `docs/DECISIONS.md` — numbered decision log; append, don't rewrite history.
-- `docs/M<n>.md` — spec + progress checklist for the milestone in flight.
+- `docs/M<n>.md` — specs of the finished milestones up to 1.0.0 (M5: config.toml and user menu reference).
 
 ## Layout
 - `src/main.rs` — App, event loop, key handling, dialogs (Mode/Act).

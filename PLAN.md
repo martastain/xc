@@ -1,4 +1,4 @@
-# xc — plan
+# xc — design and key map
 
 Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + ratatui, std threads (no tokio).
 
@@ -7,7 +7,7 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - Every function key also works as Esc+digit (Esc 1..0).
 - Never block the UI: dir reads and file ops are async tasks.
 - Reuse system tools where they're better (ssh, $EDITOR, $PAGER, zoxide, fd).
-- Theme: Catppuccin (Mocha default; Latte/Frappé/Macchiato selectable).
+- Theme: Catppuccin Mocha, single colors can be overridden in config.toml.
 
 ## Architecture
 - `Vfs` trait: list, stat, read stream, write stream, mkdir, rename, remove.
@@ -44,7 +44,9 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - Ctrl-Space (mc): size of the dir under the cursor (or of the tagged dirs); measured in the background, shown in the Size column and counted in the selection total.
 - Ctrl-X r: bulk rename in $EDITOR (tagged files, else the whole dir; one name per line).
 
-## Milestones
+## Milestones (all done, released as 1.0.0)
+New features are tracked in [GitHub issues](https://github.com/martastain/xc/issues), not here.
+
 1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, Shift-Up/Down, +, -, *),
    F3 view, F4 edit, F5 copy, F6 move, F7 mkdir, F8 delete, F10 quit, command line,
    Ctrl-O, sort keys, Esc+digit, Catppuccin, `notify` auto-refresh. Local fs only; all fs access lives in ops.rs + panel.rs, to become the Vfs trait in M2.
@@ -53,11 +55,12 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 3. ✅ **SFTP** — own SFTP v3 client over system ssh (config, agent, ProxyJump, ControlMaster); rclone remotes too.
 4. ✅ **Attributes & links** (mc Ctrl-X): chmod (C-x c), chown (C-x o), hard link (C-x l), symlink (C-x s),
    relative symlink (C-x v). Spec: docs/M4.md.
-5. **Extras** — oil-style bulk rename in $EDITOR, `z`/`zi` jump via zoxide,
-   dir compare, TOML config (`~/.config/xc/config.toml`: colors ✅, keys later), user menu (F2) ✅. Spec: docs/M5.md.
+5. ✅ **Extras** — oil-style bulk rename in $EDITOR, `z`/`zi` jump via zoxide,
+   TOML config (`~/.config/xc/config.toml`: colors), user menu (F2). Spec: docs/M5.md.
 
 ## Not doing (for now)
 - Hotlist (mc Ctrl-\): `z`/`zi` via zoxide covers it.
 - Image previews.
+- Configurable keys: mc keys are the point.
 - Writing into archives (pack/extract only).
 - mc's persistent live subshell.

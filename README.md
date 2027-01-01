@@ -69,8 +69,9 @@ After Ctrl-O the panel follows the shell's directory in bash, zsh and fish.
 
 ## Development
 
-`cargo test` and `cargo clippy`. Plans are in [PLAN.md](PLAN.md), and the reasons behind them in
-[docs/DECISIONS.md](docs/DECISIONS.md).
+`cargo test` and `cargo clippy`. The design and key map are in [PLAN.md](PLAN.md), the reasons behind them in
+[docs/DECISIONS.md](docs/DECISIONS.md), and planned features in
+[issues](https://github.com/martastain/xc/issues).
 
 Work happens on `develop`. To release, run the *Release* workflow: it fast-forwards `main`, publishes
 `v<version>` from `Cargo.toml` with Linux binaries (x86_64, aarch64), and bumps the patch version on `develop`.
