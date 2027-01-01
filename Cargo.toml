@@ -3,6 +3,7 @@ name = "xc"
 version = "1.0.0"
 edition = "2024"
 description = "Two-panel TUI file manager: Midnight Commander keys, SFTP, archives"
+license = "MIT"
 repository = "https://github.com/martastain/xc"
 
 [dependencies]

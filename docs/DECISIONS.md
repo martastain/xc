@@ -195,3 +195,5 @@ Append-only log. Format: number, date, decision, why.
 
 53. **1.0.0: milestones closed, features move to GitHub issues.** All five milestones are done and xc is in daily
     use. Dir compare is issue #1, theming (not only Catppuccin flavors) issue #2. Configurable keys are dropped.
+    The milestone specs (`docs/M2.md`–`M5.md`) are removed, git history has them; the config and user menu reference
+    moved to `docs/CONFIG.md`, known limits to `PLAN.md`. License: MIT.

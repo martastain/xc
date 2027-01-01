@@ -5,16 +5,16 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 ## Principles
 - mc keybindings by default; muscle memory beats config.
 - Every function key also works as Esc+digit (Esc 1..0).
-- Never block the UI: dir reads and file ops are async tasks.
-- Reuse system tools where they're better (ssh, $EDITOR, $PAGER, zoxide, fd).
-- Theme: Catppuccin Mocha, single colors can be overridden in config.toml.
+- Never block the UI: file operations, archive indexing and remote listings run on threads; local listings are read directly.
+- Reuse system tools where they're better (ssh, rclone, bat, zoxide, $EDITOR, $PAGER).
+- Theme: Catppuccin Mocha, single colors can be overridden in config.toml ([docs/CONFIG.md](docs/CONFIG.md)).
 
 ## Architecture
-- `Vfs` trait: list, stat, read stream, write stream, mkdir, rename, remove.
-  Backends: `local`, `archive` (zip, tar, tar.gz/xz/zst; read-only), `sftp`.
-- Panel = (vfs backend, path, listing, cursor, selection, sort).
-- Copy/move engine works on any pair of backends (local↔sftp, archive→local…).
-- Task manager: background jobs with progress, cancel, error prompts.
+- `Loc` enum = where a panel is: local dir, archive (read-only) or sftp host (ssh, or rclone serving sftp).
+- Panel = (location, listing, cursor, selection, sort).
+- `Vfs` enum (local | sftp session) = the filesystem calls of the copy/move/delete engine, which works on any pair
+  of them. Archives have their own code: extract to local, pack from local.
+- Jobs: a thread each, with progress and cancel. Errors are collected and shown at the end.
 
 ## Command line
 - `$SHELL -c` in the active panel's dir; TUI suspends, waits for a key, refreshes.
@@ -28,8 +28,9 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
   Ctrl-F5 mtime, Ctrl-F6 size. Sort order also in the F9 menu (Left/Right) for terminals that eat Ctrl-F*.
 - Quick search: Ctrl-S / Alt-S (mc). Alt-P/Alt-N = command history (mc), Alt-A = put path.
 - Pack selection/current dir: Alt-F5 (Total Commander) → dialog with target name; format from extension
-  (.zip, .tar.gz, .tar.xz, .tar.zst). Default target: other panel.
-- Enter on archive = browse inside. F5 out of it = extract.
+  (.zip, .tar, .tar.gz, .tar.xz, .tar.zst, .tar.bz2). Default target: other panel.
+- Enter on a local archive (same formats, .jar too) = browse inside. F5 out of it = extract.
+- F3/F4 on a remote file (F3 also inside archives): fetched in the background, opens when ready; F4 uploads it back if changed.
 - Enter on a plain local file = xdg-open (default app from mime associations); F3 fallback without a display.
 - Mouse: click = cursor, double-click = Enter, right-click/drag = mark, header click = sort, wheel scrolls; Shift+drag selects text.
 - Mouse in dialogs/F9 menu: buttons, list rows, menu titles/items, cursor in fields; click outside closes.
@@ -42,25 +43,22 @@ Two-panel file manager. Midnight Commander UX, a few yazi/oil features. Rust + r
 - F2 user menu: built-ins (pack, diff, du) + `[[menu]]` from config.toml; mc macros %f %d %s %t (uppercase = other panel).
 - F5/F6 with one item prefill `<other dir>/<name>` (rename while copying/moving); Shift-F5/F6 (mc): copy/rename in this dir, name prefilled.
 - Ctrl-Space (mc): size of the dir under the cursor (or of the tagged dirs); measured in the background, shown in the Size column and counted in the selection total.
-- Ctrl-X r: bulk rename in $EDITOR (tagged files, else the whole dir; one name per line).
+- Ctrl-X prefix (mc): c chmod, o chown, l hard link, s symlink, v relative symlink.
+- Ctrl-X r (not in mc): bulk rename in $EDITOR (tagged files, else the whole dir; one name per line).
 
-## Milestones (all done, released as 1.0.0)
-New features are tracked in [GitHub issues](https://github.com/martastain/xc/issues), not here.
-
-1. ✅ **Core** — panels, navigation, quick search (Ctrl-S), selection (Ins, Shift-Up/Down, +, -, *),
-   F3 view, F4 edit, F5 copy, F6 move, F7 mkdir, F8 delete, F10 quit, command line,
-   Ctrl-O, sort keys, Esc+digit, Catppuccin, `notify` auto-refresh. Local fs only; all fs access lives in ops.rs + panel.rs, to become the Vfs trait in M2.
-2. ✅ **Async + archives** — task manager with progress, quick view (Ctrl-Q: text w/ syntax
-   highlight, dir tree, archive listing, metadata), archive backend, pack (Alt-F5).
-3. ✅ **SFTP** — own SFTP v3 client over system ssh (config, agent, ProxyJump, ControlMaster); rclone remotes too.
-4. ✅ **Attributes & links** (mc Ctrl-X): chmod (C-x c), chown (C-x o), hard link (C-x l), symlink (C-x s),
-   relative symlink (C-x v). Spec: docs/M4.md.
-5. ✅ **Extras** — oil-style bulk rename in $EDITOR, `z`/`zi` jump via zoxide,
-   TOML config (`~/.config/xc/config.toml`: colors), user menu (F2). Spec: docs/M5.md.
-
-## Not doing (for now)
+## Not doing
 - Hotlist (mc Ctrl-\): `z`/`zi` via zoxide covers it.
 - Image previews.
 - Configurable keys: mc keys are the point.
 - Writing into archives (pack/extract only).
 - mc's persistent live subshell.
+
+## Known limits
+Small ones are marked `shortcut:` in the code.
+- Remote panels: no browsing of archives (copy them to a local panel first), no packing, no extracting straight to a
+  remote, no change watching (Ctrl-R reloads), quick view shows metadata only.
+- rclone panels: no command line or Ctrl-O, no symlinks.
+- F5/F6 to a typed `host:path` needs a connection to that host; open it once with `cd host:`.
+- chown and hard links are local only. Recursive chown runs on the UI thread; chmod isn't recursive.
+- Overwriting is confirmed once per copy; files inside merged dirs are then replaced without asking.
+- The ssh connection stays open for 10 minutes after quitting (ControlPersist), so reconnecting is instant.

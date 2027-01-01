@@ -37,7 +37,7 @@ impl Entry {
     }
 }
 
-/// Where a panel is. M3 adds Sftp.
+/// Where a panel is.
 #[derive(Clone)]
 pub enum Loc {
     Local(PathBuf),

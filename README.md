@@ -22,13 +22,13 @@ Run `xc`. **F1** lists the keys, **F9** opens the menu, **F10** quits. If your t
 Esc+digit works too.
 
 - **Remote panels:** `cd host:path`, `cd sftp://user@host:port/path` or `cd remote:path` (rclone) on the command
-  line, or F9 → *SFTP / rclone link* to pick a recent or configured host.
+  line, or F9 → Left or Right → *SFTP / rclone link* to pick a recent or configured host.
 - **Archives:** Enter on a local zip or tar (plain, gz, bz2, xz, zst) browses it, F5 copies files out, Alt-F5
   packs.
 - **Jumping:** `z words` and `zi` on the command line.
 - **Bulk rename:** Ctrl-X r opens the names in `$EDITOR`, one per line.
 
-Colors and your own F2 menu commands go to `~/.config/xc/config.toml`; see [docs/M5.md](docs/M5.md).
+Colors and your own F2 menu commands go to `~/.config/xc/config.toml`; see [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Goals
 
@@ -75,3 +75,7 @@ After Ctrl-O the panel follows the shell's directory in bash, zsh and fish.
 
 Work happens on `develop`. To release, run the *Release* workflow: it fast-forwards `main`, publishes
 `v<version>` from `Cargo.toml` with Linux binaries (x86_64, aarch64), and bumps the patch version on `develop`.
+
+## License
+
+[MIT](LICENSE)
